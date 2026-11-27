@@ -49,7 +49,7 @@
 			__VA_ARGS__, { } },				\
 	}
 
-#define MTK_EINT_PIN(_number, _instance, _index, _debounce) {	\
+#define MTK_EINT_PIN(_number, _instance, _index, _debounce) [_number] = {	\
 		.number = _number,				\
 		.instance = _instance,				\
 		.index = _index,				\
