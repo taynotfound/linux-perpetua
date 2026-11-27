@@ -381,6 +381,21 @@ config COMMON_CLK_MT6878
 	help
 	  This driver supports MediaTek MT6878 basic clocks.
 
+config COMMON_CLK_MT6878_CCIF
+	tristate "Clock driver for MediaTek MT6878 CCIF (modem) gates"
+	depends on COMMON_CLK_MT6878
+	help
+	  CCIF/modem interface clock gates for MT6878 (CMF Phone).
+
+config COMMON_CLK_MT6878_GCE
+	bool "MediaTek MT6878 display GCE clocks"
+	depends on COMMON_CLK_MT6878 && PM && PM_GENERIC_DOMAINS && OF
+	help
+	  Enable the native hardware-voted core and timer clocks for the
+	  MT6878 display GCE. The consumer must activate the clock provider
+	  in MM_INFRA before preparing either clock.
+	  The core and timer have separate hardware-voter registers.
+
 config COMMON_CLK_MT7622
 	tristate "Clock driver for MediaTek MT7622"
 	depends on ARCH_MEDIATEK || COMPILE_TEST

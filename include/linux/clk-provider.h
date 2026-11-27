@@ -34,6 +34,7 @@
 #define CLK_DUTY_CYCLE_PARENT	BIT(13)
 
 struct clk;
+struct clk_bulk_data;
 struct clk_hw;
 struct clk_core;
 struct dentry;
@@ -1412,6 +1413,7 @@ struct clk_hw *clk_hw_get_parent_by_index(const struct clk_hw *hw,
 int clk_hw_get_parent_index(struct clk_hw *hw);
 int clk_hw_set_parent(struct clk_hw *hw, struct clk_hw *new_parent);
 unsigned int __clk_get_enable_count(struct clk *clk);
+int clk_bulk_prepare_enable_if_active(int num_clks, const struct clk_bulk_data *clks);
 unsigned long clk_hw_get_rate(const struct clk_hw *hw);
 unsigned long clk_hw_get_flags(const struct clk_hw *hw);
 #define clk_hw_can_set_rate_parent(hw) \
