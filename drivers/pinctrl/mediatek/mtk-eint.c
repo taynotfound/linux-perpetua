@@ -525,6 +525,9 @@ int mtk_eint_do_init(struct mtk_eint *eint, struct mtk_eint_pin *eint_pin)
 	if (eint_pin) {
 		eint->pins = eint_pin;
 		for (i = 0; i < eint->hw->ap_num; i++) {
+			/* Sparse tables leave unused EINT numbers zero-filled. */
+			if (eint->pins[i].number != i)
+				continue;
 			inst = eint->pins[i].instance;
 			if (inst >= eint->nbase)
 				continue;
@@ -588,6 +591,8 @@ int mtk_eint_do_init(struct mtk_eint *eint, struct mtk_eint_pin *eint_pin)
 
 	mtk_eint_hw_init(eint);
 	for (i = 0; i < eint->hw->ap_num; i++) {
+		if (eint_pin && eint->pins[i].number != i)
+			continue;
 		inst = eint->pins[i].instance;
 		if (inst >= eint->nbase)
 			continue;
