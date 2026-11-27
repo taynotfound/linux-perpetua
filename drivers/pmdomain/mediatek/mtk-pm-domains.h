@@ -17,6 +17,8 @@
 #define MTK_SCPD_MODEM_PWRSEQ		BIT(10)
 #define MTK_SCPD_SKIP_RESET_B		BIT(11)
 #define MTK_SCPD_INFRA_PWR_CTL		BIT(12)
+/* With KEEP_DEFAULT_OFF: reject firmware-on or transitioning domains at probe. */
+#define MTK_SCPD_REQUIRE_OFF		BIT(13)
 #define MTK_SCPD_CAPS(_scpd, _x)	((_scpd)->data ?		\
 					 (_scpd)->data->caps & (_x) :	\
 					 (_scpd)->hwv_data->caps & (_x))
@@ -137,11 +139,13 @@ enum scpsys_rtff_type {
  * enum scpsys_mtcmos_type - Type of power domain controller
  * @SCPSYS_MTCMOS_TYPE_DIRECT_CTL: Power domains are controlled with direct access
  * @SCPSYS_MTCMOS_TYPE_HW_VOTER:   Hardware-assisted voted power domain control
+ * @SCPSYS_MTCMOS_TYPE_MIXED:      Direct and voted domains in one ID namespace
  * @SCPSYS_MTCMOS_TYPE_MAX:        Number of supported power domain types
  */
 enum scpsys_mtcmos_type {
 	SCPSYS_MTCMOS_TYPE_DIRECT_CTL = 0,
 	SCPSYS_MTCMOS_TYPE_HW_VOTER,
+	SCPSYS_MTCMOS_TYPE_MIXED,
 	SCPSYS_MTCMOS_TYPE_MAX
 };
 
@@ -153,6 +157,7 @@ enum scpsys_mtcmos_type {
  * @ctl_offs: The offset for main power control register.
  * @sram_pdn_bits: The mask for sram power control bits.
  * @sram_pdn_ack_bits: The mask for sram power control acked bits.
+ * @min_subsys_clks: Minimum subsystem clocks for a mixed domain.
  * @ext_buck_iso_offs: The offset for external buck isolation
  * @ext_buck_iso_mask: The mask for external buck isolation
  * @caps: The flag for active wake-up action.
@@ -166,6 +171,7 @@ struct scpsys_domain_data {
 	int ctl_offs;
 	u32 sram_pdn_bits;
 	u32 sram_pdn_ack_bits;
+	u8 min_subsys_clks;
 	int ext_buck_iso_offs;
 	u32 ext_buck_iso_mask;
 	u16 caps;
@@ -201,6 +207,11 @@ struct scpsys_hwv_domain_data {
 	u16 caps;
 };
 
+struct scpsys_domain_parent {
+	u32 parent;
+	u32 child;
+};
+
 struct scpsys_soc_data {
 	const struct scpsys_domain_data *domains_data;
 	int num_domains;
@@ -209,6 +220,8 @@ struct scpsys_soc_data {
 	enum scpsys_bus_prot_block *bus_prot_blocks;
 	int num_bus_prot_blocks;
 	enum scpsys_mtcmos_type type;
+	const struct scpsys_domain_parent *parents;
+	unsigned int num_parents;
 };
 
 #endif /* __SOC_MEDIATEK_MTK_PM_DOMAINS_H */

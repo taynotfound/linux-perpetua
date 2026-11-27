@@ -10,9 +10,11 @@
 #include <linux/clk-provider.h>
 #include <linux/container_of.h>
 #include <linux/iopoll.h>
+#include <linux/mfd/syscon.h>
 #include <linux/nvmem-provider.h>
 #include <linux/mailbox_client.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
@@ -21,8 +23,13 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
+#include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/spinlock.h>
+#include <linux/string_choices.h>
+#include <linux/thermal.h>
 #include <linux/units.h>
+#include <linux/workqueue.h>
 
 #define GPR_LP_STATE		0x0028
 #define   EB_ON_SUSPEND		0x0
@@ -125,6 +132,20 @@
 #define GF_REG_LIMIT_TABLE		0x1d54
 #define GF_REG_GPM3_TABLE		0x223C
 
+/*
+ * MT6878 layout of the GPUFreq shared status, which differs from the MT8196
+ * one past GF_REG_LEAKAGE_HT_SRAM: there are no VOLT_DAC_LOW fields.
+ */
+#define MT6878_GF_REG_PWR_CTL		0x00C4
+#define MT6878_GF_REG_SHADER_PRESENT	0x00D0
+#define MT6878_GF_REG_OPP_TABLE_GPU	0x03EC
+#define MT6878_GF_REG_OPP_TABLE_STK	0x0A7C
+/* the GPUFreq part at the start of the GPUEB carveout, as in "gpueb-mem-table" */
+#define MT6878_GF_MEM_SIZE		0x4000
+
+/* SPM (scpsys) power control register of the MFG0 domain, which holds the EB */
+#define MT6878_SPM_MFG0_PWR_CON		0x0EB4
+
 #define MFG_MT8196_E2_ID		0x101
 #define GPUEB_SLEEP_MAGIC		0x55667788UL
 #define GPUEB_MEM_MAGIC			0xBABADADAUL
@@ -135,6 +156,30 @@
 #define MAX_OPP_NUM			70
 
 #define GPUEB_MBOX_MAX_RX_SIZE		32 /* in bytes */
+
+/*
+ * How long to wait for a GPUFreq reply. Downstream waits 10 s (IPI_TIMEOUT_MS)
+ * and then gives up on the GPU; a power request can take longer than the usual
+ * few ms, so log the ones that are slow.
+ */
+#define GPUFREQ_IPI_TIMEOUT_MS		10000
+#define GPUFREQ_IPI_SLOW_MS		500
+/* how often a power request looks at the EB's power count while it waits */
+#define GPUFREQ_PWR_POLL_MS		10
+
+/* how far the EB power count may be off before its reply is taken as an error */
+#define GPUFREQ_PWR_COUNT_SLACK		4
+
+/*
+ * When the OPP could not be restored on power-on, try again this often, this
+ * many times. Genpd, the OPP core and devfreq all skip a request for the state
+ * they believe is set, so nothing else would send it again.
+ */
+#define GPUFREQ_PERF_RETRY_MS		20
+#define GPUFREQ_PERF_RETRIES		10
+
+/* no command outstanding on the GPUFreq channel */
+#define GPUFREQ_NO_CMD			(-1)
 
 /*
  * This enum is part of the ABI of the GPUEB firmware. Don't change the
@@ -162,6 +207,9 @@ enum mtk_mfg_ipi_cmd {
 	CMD_MSSV_COMMIT			= 18,
 	CMD_NUM				= 19,
 };
+
+/* GPUFreq IPI targets, for single-target commands such as CMD_COMMIT */
+#define GF_TARGET_GPU			1
 
 /*
  * This struct is part of the ABI of the GPUEB firmware. Changing it, or
@@ -245,12 +293,35 @@ struct mtk_mfg_opp_entry {
 	__le32 power_mw;
 } __packed;
 
+/**
+ * struct mtk_mfg_mbox - one mailbox channel to the EB
+ * @cl: mailbox client
+ * @rx_done: completed when a reply was taken into @rx_data
+ * @mfg: driver instance
+ * @ch: mailbox channel
+ * @tx_data: message being sent, kept off the stack
+ * @rx_data: last reply taken
+ * @lock: protects @rx_data, @expect_cmd and @stale_cmd against the RX callback
+ * @expect_cmd: command whose reply is waited for, GPUFREQ_NO_CMD if none
+ * @stale_cmd: command that was given up on and may still be answered,
+ *	GPUFREQ_NO_CMD if none
+ * @warned_echo: a reply for another command was taken once already
+ *
+ * The EB echoes the command number in its GPUFreq replies (downstream logs
+ * it as the received command). A reply that arrives after its command was
+ * given up on must not be taken as the reply to the next command.
+ */
 struct mtk_mfg_mbox {
 	struct mbox_client cl;
 	struct completion rx_done;
 	struct mtk_mfg *mfg;
 	struct mbox_chan *ch;
+	void *tx_data;
 	void *rx_data;
+	spinlock_t lock;
+	int expect_cmd;
+	int stale_cmd;
+	bool warned_echo;
 };
 
 struct mtk_mfg {
@@ -262,12 +333,14 @@ struct mtk_mfg {
 	struct clk_hw clk_stack_hw;
 	struct regulator_bulk_data *gpu_regs;
 	void __iomem *rpc;
+	struct regmap *spm;
 	void __iomem *gpr;
 	void __iomem *shared_mem;
 	phys_addr_t shared_mem_phys;
 	unsigned int shared_mem_size;
 	u16 ghpm_en_reg;
 	u32 ipi_magic;
+	bool gf_ready;
 	unsigned short num_gpu_opps;
 	unsigned short num_stack_opps;
 	struct dev_pm_opp_data *gpu_opps;
@@ -275,6 +348,34 @@ struct mtk_mfg {
 	struct mtk_mfg_mbox *gf_mbox;
 	struct mtk_mfg_mbox *slp_mbox;
 	const struct mtk_mfg_variant *variant;
+	/* serialises the EB requests of the genpd callbacks and @perf_work */
+	struct mutex lock;
+	/* the GPU is on as far as the EB was asked; under @lock */
+	bool gpu_on;
+	/* performance state last asked for; under @lock */
+	unsigned int perf_state;
+	/* @perf_state could not be applied on power-on; under @lock */
+	bool perf_pending;
+	unsigned int perf_retries;
+	struct delayed_work perf_work;
+};
+
+/**
+ * struct mtk_mfg_gf_layout - offsets in the GPUFreq shared status
+ * @freq_gpu: current GPU frequency in kHz
+ * @freq_stk: current Stack frequency in kHz
+ * @pwr_ctl: whether the EB takes power control requests (0 if not used)
+ * @shader_present: bitmask of the usable shader cores
+ * @opp_table_gpu: start of the working GPU OPP table
+ * @opp_table_stk: start of the working Stack OPP table
+ */
+struct mtk_mfg_gf_layout {
+	u16 freq_gpu;
+	u16 freq_stk;
+	u16 pwr_ctl;
+	u16 shader_present;
+	u16 opp_table_gpu;
+	u16 opp_table_stk;
 };
 
 struct mtk_mfg_variant {
@@ -284,7 +385,38 @@ struct mtk_mfg_variant {
 	unsigned int num_regulators;
 	/** @turbo_below: opp indices below this value are considered turbo */
 	unsigned int turbo_below;
+	const struct mtk_mfg_gf_layout *layout;
+	/**
+	 * @eb_fw_managed: the boot firmware loads and starts the EB, which then
+	 * keeps running. The driver can neither power it on nor put it to sleep
+	 * and only switches the GPU through it.
+	 */
+	bool eb_fw_managed;
+	/** @single_buck: one supply for GPU and stacks, OPPs set on the GPU target */
+	bool single_buck;
+	/** @gf_mem_size: size of the GPUFreq part of the shared memory, 0 if all */
+	unsigned int gf_mem_size;
+	/** @shared_mem_compat: compatible of a bootloader-made carveout to fall back to */
+	const char *shared_mem_compat;
 	int (*init)(struct mtk_mfg *mfg);
+};
+
+static const struct mtk_mfg_gf_layout mtk_mfg_mt8196_layout = {
+	.freq_gpu = GF_REG_FREQ_OUT_GPU,
+	.freq_stk = GF_REG_FREQ_OUT_STK,
+	.shader_present = GF_REG_SHADER_PRESENT,
+	.opp_table_gpu = GF_REG_OPP_TABLE_GPU,
+	.opp_table_stk = GF_REG_OPP_TABLE_STK,
+};
+
+static const struct mtk_mfg_gf_layout mtk_mfg_mt6878_layout = {
+	/* CON1/fmeter fields are debug snapshots, not live DVFS status. */
+	.freq_gpu = GF_REG_FREQ_CUR_GPU,
+	.freq_stk = GF_REG_FREQ_CUR_STK,
+	.pwr_ctl = MT6878_GF_REG_PWR_CTL,
+	.shader_present = MT6878_GF_REG_SHADER_PRESENT,
+	.opp_table_gpu = MT6878_GF_REG_OPP_TABLE_GPU,
+	.opp_table_stk = MT6878_GF_REG_OPP_TABLE_STK,
 };
 
 static inline struct mtk_mfg *mtk_mfg_from_genpd(struct generic_pm_domain *pd)
@@ -299,7 +431,16 @@ static inline void mtk_mfg_update_reg_bits(void __iomem *addr, u32 mask, u32 val
 
 static inline bool mtk_mfg_is_powered_on(struct mtk_mfg *mfg)
 {
-	return (readl(mfg->rpc + RPC_PWR_CON) & PWR_ACK_M) == PWR_ACK_M;
+	u32 val;
+
+	if (mfg->variant->eb_fw_managed) {
+		if (regmap_read(mfg->spm, MT6878_SPM_MFG0_PWR_CON, &val))
+			return false;
+	} else {
+		val = readl(mfg->rpc + RPC_PWR_CON);
+	}
+
+	return (val & PWR_ACK_M) == PWR_ACK_M;
 }
 
 static unsigned long mtk_mfg_recalc_rate_gpu(struct clk_hw *hw,
@@ -307,7 +448,7 @@ static unsigned long mtk_mfg_recalc_rate_gpu(struct clk_hw *hw,
 {
 	struct mtk_mfg *mfg = container_of(hw, struct mtk_mfg, clk_core_hw);
 
-	return readl(mfg->shared_mem + GF_REG_FREQ_OUT_GPU) * HZ_PER_KHZ;
+	return readl(mfg->shared_mem + mfg->variant->layout->freq_gpu) * HZ_PER_KHZ;
 }
 
 static int mtk_mfg_determine_rate(struct clk_hw *hw,
@@ -334,7 +475,7 @@ static unsigned long mtk_mfg_recalc_rate_stack(struct clk_hw *hw,
 {
 	struct mtk_mfg *mfg = container_of(hw, struct mtk_mfg, clk_stack_hw);
 
-	return readl(mfg->shared_mem + GF_REG_FREQ_OUT_STK) * HZ_PER_KHZ;
+	return readl(mfg->shared_mem + mfg->variant->layout->freq_stk) * HZ_PER_KHZ;
 }
 
 static const struct clk_ops mtk_mfg_clk_gpu_ops = {
@@ -371,6 +512,15 @@ static int mtk_mfg_eb_on(struct mtk_mfg *mfg)
 	 */
 	if (mtk_mfg_is_powered_on(mfg))
 		return 0;
+
+	/*
+	 * An EB the firmware manages can't be started from here. Its SRAM is
+	 * in the domain that is down, so don't touch anything behind it.
+	 */
+	if (mfg->variant->eb_fw_managed) {
+		dev_err(dev, "EB is not running\n");
+		return -ENODEV;
+	}
 
 	ret = readl_poll_timeout(mfg->rpc + RPC_GHPM_RO0_CON, val,
 				 !(val & (GHPM_PWR_STATE_M | GHPM_STATE_M)),
@@ -421,6 +571,10 @@ static int mtk_mfg_eb_off(struct mtk_mfg *mfg)
 	u32 val;
 	int ret;
 
+	/* stays up for the GPU to be switched on again */
+	if (mfg->variant->eb_fw_managed)
+		return 0;
+
 	ret = mbox_send_message(mfg->slp_mbox->ch, &msg);
 	if (ret < 0) {
 		dev_err(dev, "Cannot send sleep command: %pe\n", ERR_PTR(ret));
@@ -439,39 +593,132 @@ static int mtk_mfg_eb_off(struct mtk_mfg *mfg)
 	return 0;
 }
 
+/*
+ * End the wait for the outstanding GPUFreq reply. With @gave_up, the reply
+ * may still come: remember its command so the RX callback drops it.
+ */
+static void mtk_mfg_ipi_done(struct mtk_mfg *mfg, bool gave_up)
+{
+	struct mtk_mfg_mbox *gf = mfg->gf_mbox;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gf->lock, flags);
+	if (gave_up)
+		gf->stale_cmd = gf->expect_cmd;
+	gf->expect_cmd = GPUFREQ_NO_CMD;
+	spin_unlock_irqrestore(&gf->lock, flags);
+}
+
 /**
- * mtk_mfg_send_ipi - synchronously send an IPI message on the gpufreq channel
+ * __mtk_mfg_send_ipi - synchronously send an IPI message on the gpufreq channel
  * @mfg: pointer to this driver instance's private &struct mtk_mfg
- * @msg: pointer to a message to send; will have magic filled and response assigned
+ * @msg: pointer to a message to send; will have magic filled and response copied
  *
  * Send an IPI message on the gpufreq channel, and wait for a response. Once a
- * response is received, assign a pointer to the response buffer (valid until
- * next response is received) to @msg.
+ * response is received, copy it into @msg, whatever its return value.
+ *
+ * Returns 0 on success, negative errno on failure.
+ */
+static int mtk_mfg_ipi_send(struct mtk_mfg *mfg, struct mtk_mfg_ipi_msg *msg)
+{
+	struct mtk_mfg_mbox *gf = mfg->gf_mbox;
+	struct device *dev = &mfg->pdev->dev;
+	unsigned long flags;
+	int ret;
+
+	BUILD_BUG_ON(sizeof(*msg) > GPUEB_MBOX_MAX_RX_SIZE);
+
+	msg->magic = mfg->ipi_magic;
+	dev_dbg(dev, "GPUFreq send cmd=%u target=%u data=%u\n",
+		le32_to_cpu(msg->cmd), le32_to_cpu(msg->target),
+		le32_to_cpu(msg->u.oppidx));
+
+	/*
+	 * The mailbox core holds on to the message until the EB took it, which
+	 * may be after we gave up waiting: don't let it point into our stack.
+	 */
+	memcpy(gf->tx_data, msg, sizeof(*msg));
+
+	/* a reply that came after an earlier timeout isn't the answer to this */
+	spin_lock_irqsave(&gf->lock, flags);
+	reinit_completion(&gf->rx_done);
+	gf->expect_cmd = le32_to_cpu(msg->cmd);
+	spin_unlock_irqrestore(&gf->lock, flags);
+
+	ret = mbox_send_message(gf->ch, gf->tx_data);
+	if (ret < 0) {
+		dev_err(dev, "Cannot send GPUFreq IPI command: %pe\n", ERR_PTR(ret));
+		mtk_mfg_ipi_done(mfg, false);
+		return ret;
+	}
+
+	return 0;
+}
+
+/* wait up to @timeout jiffies for the reply to a sent message, copy it into @msg */
+static int mtk_mfg_ipi_wait(struct mtk_mfg *mfg, struct mtk_mfg_ipi_msg *msg,
+			    unsigned long timeout)
+{
+	struct mtk_mfg_mbox *gf = mfg->gf_mbox;
+	unsigned long flags;
+
+	if (!wait_for_completion_timeout(&gf->rx_done, timeout))
+		return -ETIMEDOUT;
+
+	spin_lock_irqsave(&gf->lock, flags);
+	memcpy(msg, gf->rx_data, sizeof(*msg));
+	spin_unlock_irqrestore(&gf->lock, flags);
+	dev_dbg(&mfg->pdev->dev, "GPUFreq reply cmd=%u target=%u ret=%d\n",
+		le32_to_cpu(msg->cmd), le32_to_cpu(msg->target),
+		(int)le32_to_cpu(msg->u.return_value));
+
+	return 0;
+}
+
+static int __mtk_mfg_send_ipi(struct mtk_mfg *mfg, struct mtk_mfg_ipi_msg *msg)
+{
+	struct device *dev = &mfg->pdev->dev;
+	unsigned long t0 = jiffies;
+	unsigned int ms;
+	int ret;
+
+	ret = mtk_mfg_ipi_send(mfg, msg);
+	if (ret)
+		return ret;
+
+	ret = mtk_mfg_ipi_wait(mfg, msg,
+			       msecs_to_jiffies(GPUFREQ_IPI_TIMEOUT_MS));
+	mtk_mfg_ipi_done(mfg, ret != 0);
+	if (ret) {
+		dev_err(dev, "No reply to GPUFreq IPI command %u\n", le32_to_cpu(msg->cmd));
+		return ret;
+	}
+
+	ms = jiffies_to_msecs(jiffies - t0);
+	if (ms > GPUFREQ_IPI_SLOW_MS)
+		dev_warn(dev, "GPUFreq IPI command %u took %u ms\n",
+			 le32_to_cpu(msg->cmd), ms);
+
+	return 0;
+}
+
+/**
+ * mtk_mfg_send_ipi - synchronously send an IPI message, fail on an error reply
+ * @mfg: pointer to this driver instance's private &struct mtk_mfg
+ * @msg: pointer to a message to send; will have magic filled and response copied
  *
  * Returns 0 on success, negative errno on failure.
  */
 static int mtk_mfg_send_ipi(struct mtk_mfg *mfg, struct mtk_mfg_ipi_msg *msg)
 {
-	struct device *dev = &mfg->pdev->dev;
-	unsigned long wait;
 	int ret;
 
-	msg->magic = mfg->ipi_magic;
-
-	ret = mbox_send_message(mfg->gf_mbox->ch, msg);
-	if (ret < 0) {
-		dev_err(dev, "Cannot send GPUFreq IPI command: %pe\n", ERR_PTR(ret));
+	ret = __mtk_mfg_send_ipi(mfg, msg);
+	if (ret)
 		return ret;
-	}
-
-	wait = wait_for_completion_timeout(&mfg->gf_mbox->rx_done, msecs_to_jiffies(500));
-	if (!wait)
-		return -ETIMEDOUT;
-
-	msg = mfg->gf_mbox->rx_data;
 
 	if (msg->u.return_value < 0) {
-		dev_err(dev, "IPI return: %d\n", msg->u.return_value);
+		dev_err(&mfg->pdev->dev, "IPI return: %d\n", msg->u.return_value);
 		return -EPROTO;
 	}
 
@@ -503,14 +750,139 @@ static int mtk_mfg_init_shared_mem(struct mtk_mfg *mfg)
 	return 0;
 }
 
-static int mtk_mfg_power_control(struct mtk_mfg *mfg, bool enabled)
+/**
+ * mtk_mfg_power_request - send one GPU power request to the EB
+ * @mfg: pointer to this driver instance's private &struct mtk_mfg
+ * @on: whether to ask for the GPU to be on or off
+ * @count: where to store the EB's power count after the request
+ *
+ * The EB counts power requests, and replies with the new count, or with a
+ * negative errno if switching failed. It also keeps the count in the shared
+ * status, once it is done: when the reply doesn't come, that tells whether
+ * the EB carried out the request regardless.
+ *
+ * Returns 0 if the EB took the request, negative errno otherwise.
+ */
+static int mtk_mfg_power_request(struct mtk_mfg *mfg, bool on, int *count)
 {
+	struct device *dev = &mfg->pdev->dev;
+	unsigned long end = jiffies + msecs_to_jiffies(GPUFREQ_IPI_TIMEOUT_MS);
 	struct mtk_mfg_ipi_msg msg = {};
+	bool stale_same;
+	int before, after;
+	int ret;
+
+	before = readl(mfg->shared_mem + GF_REG_POWER_COUNT);
+	after = before + (on ? 1 : -1);
 
 	msg.cmd = CMD_POWER_CONTROL;
-	msg.u.power_state = enabled ? 1 : 0;
+	msg.u.power_state = on ? 1 : 0;
 
-	return mtk_mfg_send_ipi(mfg, &msg);
+	/*
+	 * An earlier power request that was taken as done without its reply
+	 * may be answered now; the reply can't be told apart from this one's
+	 * by its command, only by the count it carries.
+	 */
+	spin_lock_irq(&mfg->gf_mbox->lock);
+	stale_same = mfg->gf_mbox->stale_cmd == CMD_POWER_CONTROL;
+	spin_unlock_irq(&mfg->gf_mbox->lock);
+
+	ret = mtk_mfg_ipi_send(mfg, &msg);
+	if (ret)
+		return ret;
+
+	/*
+	 * Now and then the EB switches the GPU but never replies. Everything
+	 * waiting for the GPU would stall for the whole timeout; its power
+	 * count tells that the request is done, so stop waiting then.
+	 */
+	do {
+		ret = mtk_mfg_ipi_wait(mfg, &msg,
+				       msecs_to_jiffies(GPUFREQ_PWR_POLL_MS));
+		if (!ret) {
+			*count = msg.u.return_value;
+			if (stale_same && *count >= 0 && *count != after) {
+				/* the late reply to the earlier request */
+				dev_dbg(dev, "dropped a late power reply, count %d\n",
+					*count);
+				spin_lock_irq(&mfg->gf_mbox->lock);
+				mfg->gf_mbox->stale_cmd = GPUFREQ_NO_CMD;
+				spin_unlock_irq(&mfg->gf_mbox->lock);
+				stale_same = false;
+				continue;
+			}
+			mtk_mfg_ipi_done(mfg, false);
+			return 0;
+		}
+		*count = readl(mfg->shared_mem + GF_REG_POWER_COUNT);
+		if (*count == after) {
+			dev_dbg(dev, "EB switched the GPU %s without a reply, count %d\n",
+				str_on_off(on), *count);
+			/* its reply may still come: don't take it for the next one's */
+			mtk_mfg_ipi_done(mfg, true);
+			return 0;
+		}
+	} while (time_before(jiffies, end));
+
+	mtk_mfg_ipi_done(mfg, true);
+	dev_err(dev, "No reply to GPUFreq IPI command %u, count %d\n",
+		le32_to_cpu(msg.cmd), *count);
+
+	return -ETIMEDOUT;
+}
+
+static int mtk_mfg_power_control(struct mtk_mfg *mfg, bool enabled)
+{
+	const struct mtk_mfg_gf_layout *l = mfg->variant->layout;
+	struct device *dev = &mfg->pdev->dev;
+	struct mtk_mfg_ipi_msg msg = {};
+	int want = enabled ? 1 : 0;
+	bool on = enabled;
+	int count, i, ret;
+
+	/* the shared status isn't there yet: just send the request */
+	if (!mfg->gf_ready) {
+		msg.cmd = CMD_POWER_CONTROL;
+		msg.u.power_state = enabled ? 1 : 0;
+
+		return mtk_mfg_send_ipi(mfg, &msg);
+	}
+
+	/*
+	 * The EB says in the shared status whether it switches the GPU on
+	 * request. If it doesn't, it keeps the GPU powered by itself.
+	 */
+	if (l->pwr_ctl && !readl(mfg->shared_mem + l->pwr_ctl))
+		return 0;
+
+	/*
+	 * The EB switches the GPU only when its power count goes from 0 to 1
+	 * or from 1 to 0, as downstream's __gpufreq_power_control() does, so
+	 * the count must follow the domain: 1 when on, 0 when off. A request
+	 * whose reply was missed leaves the count one off. Every request after
+	 * it then misses the switch, and the GPU stays in the wrong state for
+	 * good while the domain flips. Step the count back to where it belongs
+	 * instead; the steps in between don't touch the hardware.
+	 */
+	for (i = 0; i <= GPUFREQ_PWR_COUNT_SLACK; i++) {
+		ret = mtk_mfg_power_request(mfg, on, &count);
+		if (ret)
+			return ret;
+
+		if (count == want)
+			return 0;
+
+		if (abs(count - want) > GPUFREQ_PWR_COUNT_SLACK) {
+			dev_err(dev, "IPI return: %d\n", count);
+			return -EPROTO;
+		}
+
+		dev_warn(dev, "EB GPU power count is %d, not %d, correcting\n",
+			 count, want);
+		on = count < want;
+	}
+
+	return -EPROTO;
 }
 
 static int mtk_mfg_set_oppidx(struct mtk_mfg *mfg, unsigned int opp_idx)
@@ -521,9 +893,16 @@ static int mtk_mfg_set_oppidx(struct mtk_mfg *mfg, unsigned int opp_idx)
 	if (opp_idx >= mfg->num_gpu_opps)
 		return -EINVAL;
 
-	msg.cmd = CMD_FIX_DUAL_TARGET_OPPIDX;
-	msg.u.dual_commit.gpu_oppidx = opp_idx;
-	msg.u.dual_commit.stack_oppidx = opp_idx;
+	if (mfg->variant->single_buck) {
+		/* the EB derives the Stack OPP from the GPU one */
+		msg.cmd = CMD_COMMIT;
+		msg.target = GF_TARGET_GPU;
+		msg.u.oppidx = opp_idx;
+	} else {
+		msg.cmd = CMD_FIX_DUAL_TARGET_OPPIDX;
+		msg.u.dual_commit.gpu_oppidx = opp_idx;
+		msg.u.dual_commit.stack_oppidx = opp_idx;
+	}
 
 	ret = mtk_mfg_send_ipi(mfg, &msg);
 	if (ret) {
@@ -537,6 +916,7 @@ static int mtk_mfg_set_oppidx(struct mtk_mfg *mfg, unsigned int opp_idx)
 
 static int mtk_mfg_read_opp_tables(struct mtk_mfg *mfg)
 {
+	const struct mtk_mfg_gf_layout *l = mfg->variant->layout;
 	struct device *dev = &mfg->pdev->dev;
 	struct mtk_mfg_opp_entry e = {};
 	unsigned int i;
@@ -569,7 +949,7 @@ static int mtk_mfg_read_opp_tables(struct mtk_mfg *mfg)
 	}
 
 	for (i = 0; i < mfg->num_gpu_opps; i++) {
-		memcpy_fromio(&e, mfg->shared_mem + GF_REG_OPP_TABLE_GPU + i * sizeof(e),
+		memcpy_fromio(&e, mfg->shared_mem + l->opp_table_gpu + i * sizeof(e),
 			      sizeof(e));
 		if (mem_is_zero(&e, sizeof(e))) {
 			dev_err(dev, "ran into an empty GPU OPP at index %u\n",
@@ -578,13 +958,12 @@ static int mtk_mfg_read_opp_tables(struct mtk_mfg *mfg)
 		}
 		mfg->gpu_opps[i].freq = e.freq_khz * HZ_PER_KHZ;
 		mfg->gpu_opps[i].u_volt = e.voltage_core * 10;
-		mfg->gpu_opps[i].level = i;
 		if (i < mfg->variant->turbo_below)
 			mfg->gpu_opps[i].turbo = true;
 	}
 
 	for (i = 0; i < mfg->num_stack_opps; i++) {
-		memcpy_fromio(&e, mfg->shared_mem + GF_REG_OPP_TABLE_STK + i * sizeof(e),
+		memcpy_fromio(&e, mfg->shared_mem + l->opp_table_stk + i * sizeof(e),
 			      sizeof(e));
 		if (mem_is_zero(&e, sizeof(e))) {
 			dev_err(dev, "ran into an empty Stack OPP at index %u\n",
@@ -593,7 +972,6 @@ static int mtk_mfg_read_opp_tables(struct mtk_mfg *mfg)
 		}
 		mfg->stack_opps[i].freq = e.freq_khz * HZ_PER_KHZ;
 		mfg->stack_opps[i].u_volt = e.voltage_core * 10;
-		mfg->stack_opps[i].level = i;
 		if (i < mfg->variant->turbo_below)
 			mfg->stack_opps[i].turbo = true;
 	}
@@ -640,16 +1018,65 @@ static const struct mtk_mfg_variant mtk_mfg_mt8196_variant = {
 	.regulator_names = mtk_mfg_mt8196_regulators,
 	.num_regulators = ARRAY_SIZE(mtk_mfg_mt8196_regulators),
 	.turbo_below = 7,
+	.layout = &mtk_mfg_mt8196_layout,
 	.init = mtk_mfg_mt8196_init,
+};
+
+/*
+ * MT6878: the EB is loaded and started by the boot firmware in the MFG0
+ * domain, and controls the GPU supplies, PLLs and MTCMOS itself. The AP only
+ * asks it to switch the GPU and to change the OPP.
+ */
+static const struct mtk_mfg_variant mtk_mfg_mt6878_variant = {
+	.layout = &mtk_mfg_mt6878_layout,
+	.eb_fw_managed = true,
+	.single_buck = true,
+	.gf_mem_size = MT6878_GF_MEM_SIZE,
+	.shared_mem_compat = "mediatek,me_GPUEB_SHARED",
 };
 
 static void mtk_mfg_mbox_rx_callback(struct mbox_client *cl, void *mssg)
 {
 	struct mtk_mfg_mbox *mb = container_of(cl, struct mtk_mfg_mbox, cl);
+	struct device *dev = cl->dev;
+	unsigned long flags;
+	int cmd;
 
-	if (mb->rx_data)
-		mb->rx_data = memcpy(mb->rx_data, mssg, GPUEB_MBOX_MAX_RX_SIZE);
+	if (!mb->rx_data) {
+		complete(&mb->rx_done);
+		return;
+	}
+
+	cmd = le32_to_cpu(((struct mtk_mfg_ipi_msg *)mssg)->cmd);
+
+	spin_lock_irqsave(&mb->lock, flags);
+	if (mb->expect_cmd == GPUFREQ_NO_CMD) {
+		/* nobody waits: a reply to a command that was given up on */
+		if (cmd == mb->stale_cmd)
+			mb->stale_cmd = GPUFREQ_NO_CMD;
+		spin_unlock_irqrestore(&mb->lock, flags);
+		dev_dbg(dev, "dropped a GPUFreq reply to command %d, nothing outstanding\n",
+			cmd);
+		return;
+	}
+	if (cmd != mb->expect_cmd && cmd == mb->stale_cmd) {
+		int expect = mb->expect_cmd;
+
+		mb->stale_cmd = GPUFREQ_NO_CMD;
+		spin_unlock_irqrestore(&mb->lock, flags);
+		dev_dbg(dev, "dropped a late GPUFreq reply to command %d, waiting for %d\n",
+			cmd, expect);
+		return;
+	}
+	if (cmd != mb->expect_cmd && !mb->warned_echo) {
+		/* not seen on MT6878; keep the old behaviour, but say so */
+		mb->warned_echo = true;
+		dev_warn(dev, "GPUFreq reply for command %d while waiting for %d\n",
+			 cmd, mb->expect_cmd);
+	}
+	memcpy(mb->rx_data, mssg, GPUEB_MBOX_MAX_RX_SIZE);
 	complete(&mb->rx_done);
+	spin_unlock_irqrestore(&mb->lock, flags);
 }
 
 static int mtk_mfg_attach_dev(struct generic_pm_domain *pd, struct device *dev)
@@ -659,6 +1086,7 @@ static int mtk_mfg_attach_dev(struct generic_pm_domain *pd, struct device *dev)
 	struct dev_pm_opp_data *go = mfg->gpu_opps;
 	struct dev_pm_opp_data *prev_o = NULL;
 	struct dev_pm_opp_data *o;
+	struct dev_pm_opp_data data;
 	int i, ret;
 
 	for (i = mfg->num_gpu_opps - 1; i >= 0; i--) {
@@ -680,10 +1108,16 @@ static int mtk_mfg_attach_dev(struct generic_pm_domain *pd, struct device *dev)
 		if (prev_o && prev_o->freq == o->freq)
 			continue;
 
-		ret = dev_pm_opp_add_dynamic(dev, o);
+		/*
+		 * Firmware indices run from fastest to slowest. Genpd levels
+		 * increase with performance, and zero means no performance vote.
+		 */
+		data = *o;
+		data.level = mfg->num_gpu_opps - i;
+		ret = dev_pm_opp_add_dynamic(dev, &data);
 		if (ret) {
 			dev_err(dev, "Failed to add OPP level %u from PD %s: %pe\n",
-				o->level, pd->name, ERR_PTR(ret));
+				data.level, pd->name, ERR_PTR(ret));
 			dev_pm_opp_remove_all_dynamic(dev);
 			return ret;
 		}
@@ -698,10 +1132,71 @@ static void mtk_mfg_detach_dev(struct generic_pm_domain *pd, struct device *dev)
 	dev_pm_opp_remove_all_dynamic(dev);
 }
 
+/* called with mfg->lock held */
+static int mtk_mfg_apply_performance(struct mtk_mfg *mfg, unsigned int state)
+{
+	unsigned int idx;
+	int ret;
+
+	lockdep_assert_held(&mfg->lock);
+
+	if (state > mfg->num_gpu_opps)
+		return -EINVAL;
+
+	/* No vote uses the lowest OPP; keep zero out of the live OPP levels. */
+	idx = mfg->num_gpu_opps - max(state, 1U);
+	ret = mtk_mfg_set_oppidx(mfg, idx);
+	dev_dbg(&mfg->pdev->dev,
+		"pstate=%u idx=%u ret=%d shared_idx=%u freq=%lu power=%u active=%u\n",
+		state, idx, ret, readl(mfg->shared_mem + GF_REG_GPU_OPP_IDX),
+		mtk_mfg_recalc_rate_gpu(&mfg->clk_core_hw, 0),
+		readl(mfg->shared_mem + GF_REG_POWER_COUNT),
+		readl(mfg->shared_mem + GF_REG_ACTIVE_COUNT));
+	if (!ret) {
+		mfg->perf_state = state;
+		mfg->perf_pending = false;
+	}
+	return ret;
+}
+
+/*
+ * The OPP asked for could not be restored when the GPU was switched on. The
+ * domain stays on (failing the power-on would leave the GPU's runtime PM in
+ * error for good), and the request is sent again from here until it is taken.
+ */
+static void mtk_mfg_perf_work(struct work_struct *work)
+{
+	struct mtk_mfg *mfg = container_of(to_delayed_work(work), struct mtk_mfg,
+					   perf_work);
+	struct device *dev = &mfg->pdev->dev;
+	int ret;
+
+	mutex_lock(&mfg->lock);
+	if (!mfg->gpu_on || !mfg->perf_pending)
+		goto out;
+
+	ret = mtk_mfg_apply_performance(mfg, mfg->perf_state);
+	if (!ret) {
+		dev_info(dev, "OPP for performance state %u restored after %u retries\n",
+			 mfg->perf_state, mfg->perf_retries + 1);
+		goto out;
+	}
+
+	if (++mfg->perf_retries < GPUFREQ_PERF_RETRIES)
+		queue_delayed_work(system_freezable_wq, &mfg->perf_work,
+				   msecs_to_jiffies(GPUFREQ_PERF_RETRY_MS << mfg->perf_retries));
+	else
+		dev_err(dev, "OPP for performance state %u not restored: %pe\n",
+			mfg->perf_state, ERR_PTR(ret));
+out:
+	mutex_unlock(&mfg->lock);
+}
+
 static int mtk_mfg_set_performance(struct generic_pm_domain *pd,
 				   unsigned int state)
 {
 	struct mtk_mfg *mfg = mtk_mfg_from_genpd(pd);
+	int ret = 0;
 
 	/*
 	 * pmdomain core intentionally sets a performance state before turning
@@ -710,15 +1205,36 @@ static int mtk_mfg_set_performance(struct generic_pm_domain *pd,
 	 * powered on. To do this, return cleanly without taking action, and
 	 * defer setting what pmdomain core set in mtk_mfg_power_on.
 	 */
-	if (mfg->pd.status != GENPD_STATE_ON)
-		return 0;
+	mutex_lock(&mfg->lock);
+	if (mfg->pd.status != GENPD_STATE_ON || !mfg->gpu_on) {
+		/* applied by mtk_mfg_power_on(), from pd->performance_state */
+		mfg->perf_state = state;
+		goto out;
+	}
 
-	return mtk_mfg_set_oppidx(mfg, state);
+	ret = mtk_mfg_apply_performance(mfg, state);
+out:
+	mutex_unlock(&mfg->lock);
+	return ret;
 }
+
+static int __mtk_mfg_power_on(struct mtk_mfg *mfg);
 
 static int mtk_mfg_power_on(struct generic_pm_domain *pd)
 {
 	struct mtk_mfg *mfg = mtk_mfg_from_genpd(pd);
+	int ret;
+
+	mutex_lock(&mfg->lock);
+	ret = __mtk_mfg_power_on(mfg);
+	mutex_unlock(&mfg->lock);
+
+	return ret;
+}
+
+static int __mtk_mfg_power_on(struct mtk_mfg *mfg)
+{
+	struct generic_pm_domain *pd = &mfg->pd;
 	int ret;
 
 	ret = regulator_bulk_enable(mfg->variant->num_regulators,
@@ -738,18 +1254,33 @@ static int mtk_mfg_power_on(struct generic_pm_domain *pd)
 	if (ret)
 		goto err_disable_clks;
 
-	mfg->ipi_magic = readl(mfg->gpr + GPR_IPI_MAGIC);
+	/* a firmware-managed EB keeps running: the magic is read in probe */
+	if (!mfg->variant->eb_fw_managed)
+		mfg->ipi_magic = readl(mfg->gpr + GPR_IPI_MAGIC);
 
 	ret = mtk_mfg_power_control(mfg, true);
 	if (ret)
 		goto err_eb_off;
+	mfg->gpu_on = true;
 
 	/* Don't try to set a OPP in probe before OPPs have been read from EB */
 	if (mfg->gpu_opps) {
 		/* The aforementioned deferred setting of pmdomain's state */
-		ret = mtk_mfg_set_oppidx(mfg, pd->performance_state);
-		if (ret)
-			dev_warn(&mfg->pdev->dev, "Failed to set oppidx in %s\n", __func__);
+		mfg->perf_state = pd->performance_state;
+		ret = mtk_mfg_apply_performance(mfg, mfg->perf_state);
+		if (ret) {
+			/*
+			 * Genpd, the OPP core and devfreq take this state as
+			 * set and won't ask for it again: retry from a work.
+			 */
+			dev_warn(&mfg->pdev->dev,
+				 "Failed to restore OPP for performance state %u: %pe, retrying\n",
+				 mfg->perf_state, ERR_PTR(ret));
+			mfg->perf_pending = true;
+			mfg->perf_retries = 0;
+			queue_delayed_work(system_freezable_wq, &mfg->perf_work,
+					   msecs_to_jiffies(GPUFREQ_PERF_RETRY_MS));
+		}
 	}
 
 	return 0;
@@ -766,9 +1297,22 @@ err_disable_regulators:
 	return ret;
 }
 
+static int __mtk_mfg_power_off(struct mtk_mfg *mfg);
+
 static int mtk_mfg_power_off(struct generic_pm_domain *pd)
 {
 	struct mtk_mfg *mfg = mtk_mfg_from_genpd(pd);
+	int ret;
+
+	mutex_lock(&mfg->lock);
+	ret = __mtk_mfg_power_off(mfg);
+	mutex_unlock(&mfg->lock);
+
+	return ret;
+}
+
+static int __mtk_mfg_power_off(struct mtk_mfg *mfg)
+{
 	struct device *dev = &mfg->pdev->dev;
 	int ret;
 
@@ -777,6 +1321,9 @@ static int mtk_mfg_power_off(struct generic_pm_domain *pd)
 		dev_err(dev, "power_control failed: %pe\n", ERR_PTR(ret));
 		return ret;
 	}
+	/* a pending OPP retry is dropped: power-on applies the state again */
+	mfg->gpu_on = false;
+	mfg->perf_pending = false;
 
 	ret = mtk_mfg_eb_off(mfg);
 	if (ret) {
@@ -805,12 +1352,19 @@ static int mtk_mfg_init_mbox(struct mtk_mfg *mfg)
 	if (!gf)
 		return -ENOMEM;
 
+	gf->tx_data = devm_kzalloc(dev, sizeof(struct mtk_mfg_ipi_msg), GFP_KERNEL);
+	if (!gf->tx_data)
+		return -ENOMEM;
+
 	gf->rx_data = devm_kzalloc(dev, GPUEB_MBOX_MAX_RX_SIZE, GFP_KERNEL);
 	if (!gf->rx_data)
 		return -ENOMEM;
 
 	gf->mfg = mfg;
 	init_completion(&gf->rx_done);
+	spin_lock_init(&gf->lock);
+	gf->expect_cmd = GPUFREQ_NO_CMD;
+	gf->stale_cmd = GPUFREQ_NO_CMD;
 	gf->cl.dev = dev;
 	gf->cl.rx_callback = mtk_mfg_mbox_rx_callback;
 	gf->cl.tx_tout = GPUEB_TIMEOUT_US / USEC_PER_MSEC;
@@ -819,6 +1373,10 @@ static int mtk_mfg_init_mbox(struct mtk_mfg *mfg)
 		return PTR_ERR(gf->ch);
 
 	mfg->gf_mbox = gf;
+
+	/* a firmware-managed EB isn't put to sleep */
+	if (mfg->variant->eb_fw_managed)
+		return 0;
 
 	slp = devm_kzalloc(dev, sizeof(*slp), GFP_KERNEL);
 	if (!slp)
@@ -836,6 +1394,90 @@ static int mtk_mfg_init_mbox(struct mtk_mfg *mfg)
 	}
 
 	mfg->slp_mbox = slp;
+
+	return 0;
+}
+
+static void mtk_mfg_free_mbox(struct mtk_mfg *mfg)
+{
+	if (mfg->slp_mbox) {
+		mbox_free_channel(mfg->slp_mbox->ch);
+		mfg->slp_mbox->ch = NULL;
+	}
+	mbox_free_channel(mfg->gf_mbox->ch);
+	mfg->gf_mbox->ch = NULL;
+}
+
+/*
+ * Some bootloaders create the EB carveout themselves, as a reserved-memory
+ * node without a phandle; find it by its compatible then.
+ */
+static int mtk_mfg_find_fw_shared_mem(struct mtk_mfg *mfg, struct resource *res)
+{
+	struct device_node *parent;
+	int ret = -ENODEV;
+
+	parent = of_find_node_by_path("/reserved-memory");
+	if (!parent)
+		return -ENODEV;
+
+	for_each_available_child_of_node_scoped(parent, np) {
+		if (!of_device_is_compatible(np, mfg->variant->shared_mem_compat))
+			continue;
+		if (!of_property_read_bool(np, "no-map")) {
+			ret = -EINVAL;
+			break;
+		}
+		ret = of_address_to_resource(np, 0, res);
+		break;
+	}
+	of_node_put(parent);
+
+	return ret;
+}
+
+static int mtk_mfg_get_shared_mem(struct mtk_mfg *mfg)
+{
+	struct device *dev = &mfg->pdev->dev;
+	struct resource res;
+	int ret;
+
+	ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &res);
+	if (ret == -ENODEV && mfg->variant->shared_mem_compat)
+		ret = mtk_mfg_find_fw_shared_mem(mfg, &res);
+	if (ret)
+		return dev_err_probe(dev, ret, "Couldn't get GPUEB shared memory\n");
+
+	mfg->shared_mem_size = resource_size(&res);
+	if (mfg->variant->gf_mem_size) {
+		if (mfg->shared_mem_size < mfg->variant->gf_mem_size)
+			return dev_err_probe(dev, -EINVAL, "GPUEB shared memory too small\n");
+		mfg->shared_mem_size = mfg->variant->gf_mem_size;
+	}
+
+	mfg->shared_mem = devm_ioremap(dev, res.start, mfg->shared_mem_size);
+	if (!mfg->shared_mem)
+		return dev_err_probe(dev, -ENOMEM, "Can't ioremap GPUEB shared memory\n");
+	mfg->shared_mem_phys = res.start;
+
+	return 0;
+}
+
+/*
+ * Attach to an EB that the firmware started: it must be running, and it
+ * leaves the IPI magic in a GPR. The downstream driver clears the GPR after
+ * reading it; keep it, so that the driver can be bound again.
+ */
+static int mtk_mfg_eb_attach(struct mtk_mfg *mfg)
+{
+	struct device *dev = &mfg->pdev->dev;
+
+	if (!mtk_mfg_is_powered_on(mfg))
+		return dev_err_probe(dev, -ENODEV, "EB domain is off\n");
+
+	mfg->ipi_magic = readl(mfg->gpr + GPR_IPI_MAGIC);
+	if (!mfg->ipi_magic)
+		return dev_err_probe(dev, -ENODEV, "EB gave no IPI magic\n");
 
 	return 0;
 }
@@ -912,7 +1554,7 @@ static int mtk_mfg_init_nvmem_provider(struct mtk_mfg *mfg)
 		return dev_err_probe(dev, PTR_ERR(nvdev), "Couldn't register nvmem provider\n");
 
 	cell.name = "shader-present";
-	cell.offset = GF_REG_SHADER_PRESENT;
+	cell.offset = mfg->variant->layout->shader_present;
 	cell.bytes = 4;
 	cell.np = of_get_child_by_name(dev->of_node, cell.name);
 
@@ -927,12 +1569,54 @@ static int mtk_mfg_init_nvmem_provider(struct mtk_mfg *mfg)
 	return 0;
 }
 
+/*
+ * GPU temperature as the EB keeps it in the shared status: degrees Celsius,
+ * -274 before the first measurement (the downstream
+ * gpufreq_get_cur_temperature() reads the same word). The EB measures while
+ * the GPU is on; with the GPU off the last value stays, which a passive trip
+ * can live with. Registered only when a thermal zone in the device tree
+ * names this node as its sensor.
+ */
+static int mtk_mfg_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	struct mtk_mfg *mfg = thermal_zone_device_priv(tz);
+	int t;
+
+	if (!mfg->gf_ready)
+		return -EAGAIN;
+
+	t = (int)readl(mfg->shared_mem + GF_REG_TEMP_RAW);
+	if (t < -40 || t > 150)
+		return -EAGAIN;
+
+	*temp = t * MILLIDEGREE_PER_DEGREE;
+
+	return 0;
+}
+
+static const struct thermal_zone_device_ops mtk_mfg_thermal_ops = {
+	.get_temp = mtk_mfg_get_temp,
+};
+
+static void mtk_mfg_init_thermal(struct mtk_mfg *mfg)
+{
+	struct device *dev = &mfg->pdev->dev;
+	struct thermal_zone_device *tz;
+
+	tz = devm_thermal_of_zone_register(dev, 0, mfg, &mtk_mfg_thermal_ops);
+	if (IS_ERR(tz)) {
+		if (PTR_ERR(tz) != -ENODEV)
+			dev_warn(dev, "GPU thermal zone not registered: %pe\n", tz);
+		return;
+	}
+	dev_info(dev, "GPU thermal zone from the EB temperature\n");
+}
+
 static int mtk_mfg_probe(struct platform_device *pdev)
 {
 	struct mtk_mfg *mfg;
 	struct device *dev = &pdev->dev;
 	const struct mtk_mfg_variant *data = of_device_get_match_data(dev);
-	struct resource res;
 	int ret, i;
 
 	mfg = devm_kzalloc(dev, sizeof(*mfg), GFP_KERNEL);
@@ -941,6 +1625,8 @@ static int mtk_mfg_probe(struct platform_device *pdev)
 
 	mfg->pdev = pdev;
 	mfg->variant = data;
+	mutex_init(&mfg->lock);
+	INIT_DELAYED_WORK(&mfg->perf_work, mtk_mfg_perf_work);
 
 	dev_set_drvdata(dev, mfg);
 
@@ -949,12 +1635,27 @@ static int mtk_mfg_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(mfg->gpr),
 				     "Couldn't retrieve GPR MMIO registers\n");
 
-	mfg->rpc = devm_platform_ioremap_resource(pdev, 1);
-	if (IS_ERR(mfg->rpc))
-		return dev_err_probe(dev, PTR_ERR(mfg->rpc),
-				     "Couldn't retrieve RPC MMIO registers\n");
+	if (data->eb_fw_managed) {
+		/* the GPR space is EB SRAM: check that it's powered first */
+		mfg->spm = syscon_regmap_lookup_by_phandle(dev->of_node,
+							   "mediatek,scpsys");
+		if (IS_ERR(mfg->spm))
+			return dev_err_probe(dev, PTR_ERR(mfg->spm),
+					     "Couldn't get SCPSYS regmap\n");
+		/* nor the mailbox, which sits in the same domain */
+		if (!mtk_mfg_is_powered_on(mfg))
+			return dev_err_probe(dev, -ENODEV, "EB domain is off\n");
+	} else {
+		mfg->rpc = devm_platform_ioremap_resource(pdev, 1);
+		if (IS_ERR(mfg->rpc))
+			return dev_err_probe(dev, PTR_ERR(mfg->rpc),
+					     "Couldn't retrieve RPC MMIO registers\n");
+	}
 
-	mfg->clk_eb = devm_clk_get(dev, "eb");
+	if (data->eb_fw_managed)
+		mfg->clk_eb = devm_clk_get_optional(dev, "eb");
+	else
+		mfg->clk_eb = devm_clk_get(dev, "eb");
 	if (IS_ERR(mfg->clk_eb))
 		return dev_err_probe(dev, PTR_ERR(mfg->clk_eb),
 				     "Couldn't get 'eb' clock\n");
@@ -983,15 +1684,9 @@ static int mtk_mfg_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "Couldn't get GPU regulators\n");
 
-	ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &res);
+	ret = mtk_mfg_get_shared_mem(mfg);
 	if (ret)
-		return dev_err_probe(dev, ret, "Couldn't get GPUEB shared memory\n");
-
-	mfg->shared_mem = devm_ioremap(dev, res.start, resource_size(&res));
-	if (!mfg->shared_mem)
-		return dev_err_probe(dev, -ENOMEM, "Can't ioremap GPUEB shared memory\n");
-	mfg->shared_mem_size = resource_size(&res);
-	mfg->shared_mem_phys = res.start;
+		return ret;
 
 	if (data->init) {
 		ret = data->init(mfg);
@@ -1017,16 +1712,40 @@ static int mtk_mfg_probe(struct platform_device *pdev)
 		goto err_remove_genpd;
 	}
 
-	ret = mtk_mfg_power_on(&mfg->pd);
-	if (ret) {
-		dev_err_probe(dev, ret, "Failed to power on MFG\n");
-		goto err_free_mbox;
-	}
+	if (data->eb_fw_managed) {
+		/*
+		 * The EB runs already: hand it the shared memory before the
+		 * first GPU power request, as it keeps its state there.
+		 */
+		ret = mtk_mfg_eb_attach(mfg);
+		if (ret)
+			goto err_free_mbox;
 
-	ret = mtk_mfg_init_shared_mem(mfg);
-	if (ret) {
-		dev_err_probe(dev, ret, "Couldn't initialize EB shared memory\n");
-		goto err_power_off;
+		ret = mtk_mfg_init_shared_mem(mfg);
+		if (ret) {
+			dev_err_probe(dev, ret, "Couldn't initialize EB shared memory\n");
+			goto err_free_mbox;
+		}
+		mfg->gf_ready = true;
+
+		ret = mtk_mfg_power_on(&mfg->pd);
+		if (ret) {
+			dev_err_probe(dev, ret, "Failed to power on MFG\n");
+			goto err_free_mbox;
+		}
+	} else {
+		ret = mtk_mfg_power_on(&mfg->pd);
+		if (ret) {
+			dev_err_probe(dev, ret, "Failed to power on MFG\n");
+			goto err_free_mbox;
+		}
+
+		ret = mtk_mfg_init_shared_mem(mfg);
+		if (ret) {
+			dev_err_probe(dev, ret, "Couldn't initialize EB shared memory\n");
+			goto err_power_off;
+		}
+		mfg->gf_ready = true;
 	}
 
 	ret = mtk_mfg_read_opp_tables(mfg);
@@ -1049,15 +1768,15 @@ static int mtk_mfg_probe(struct platform_device *pdev)
 		goto err_power_off;
 	}
 
+	mtk_mfg_init_thermal(mfg);
+
 	return 0;
 
 err_power_off:
 	mtk_mfg_power_off(&mfg->pd);
+	cancel_delayed_work_sync(&mfg->perf_work);
 err_free_mbox:
-	mbox_free_channel(mfg->slp_mbox->ch);
-	mfg->slp_mbox->ch = NULL;
-	mbox_free_channel(mfg->gf_mbox->ch);
-	mfg->gf_mbox->ch = NULL;
+	mtk_mfg_free_mbox(mfg);
 err_remove_genpd:
 	pm_genpd_remove(&mfg->pd);
 
@@ -1065,6 +1784,7 @@ err_remove_genpd:
 }
 
 static const struct of_device_id mtk_mfg_of_match[] = {
+	{ .compatible = "mediatek,mt6878-gpufreq", .data = &mtk_mfg_mt6878_variant },
 	{ .compatible = "mediatek,mt8196-gpufreq", .data = &mtk_mfg_mt8196_variant },
 	{}
 };
@@ -1073,18 +1793,21 @@ MODULE_DEVICE_TABLE(of, mtk_mfg_of_match);
 static void mtk_mfg_remove(struct platform_device *pdev)
 {
 	struct mtk_mfg *mfg = dev_get_drvdata(&pdev->dev);
+	bool on;
 
-	if (mtk_mfg_is_powered_on(mfg))
+	/* a firmware-managed EB is always on, the GPU behind it may not be */
+	if (mfg->variant->eb_fw_managed)
+		on = mfg->pd.status == GENPD_STATE_ON;
+	else
+		on = mtk_mfg_is_powered_on(mfg);
+	if (on)
 		mtk_mfg_power_off(&mfg->pd);
+	cancel_delayed_work_sync(&mfg->perf_work);
 
 	of_genpd_del_provider(pdev->dev.of_node);
 	pm_genpd_remove(&mfg->pd);
 
-	mbox_free_channel(mfg->gf_mbox->ch);
-	mfg->gf_mbox->ch = NULL;
-
-	mbox_free_channel(mfg->slp_mbox->ch);
-	mfg->slp_mbox->ch = NULL;
+	mtk_mfg_free_mbox(mfg);
 }
 
 static struct platform_driver mtk_mfg_driver = {

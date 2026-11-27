@@ -2,6 +2,7 @@
 /*
  * Copyright (c) 2020 Collabora Ltd.
  */
+#include <dt-bindings/clock/mediatek,mt6878-display-voter.h>
 #include <linux/arm-smccc.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
@@ -9,6 +10,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/of_clk.h>
 #include <linux/platform_device.h>
@@ -16,10 +18,15 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/soc/mediatek/infracfg.h>
+#include <linux/soc/mediatek/mt6878-display-gates.h>
+#include <linux/soc/mediatek/mt6878-disp-iommu.h>
+#include <linux/soc/mediatek/mt6878-display-voter.h>
 #include <linux/soc/mediatek/mtk_sip_svc.h>
 
 #include "mt6735-pm-domains.h"
 #include "mt6795-pm-domains.h"
+#include "mt6878-pm-domains.h"
+#include "mt6878-display-pm-domains.h"
 #include "mt6893-pm-domains.h"
 #include "mt8167-pm-domains.h"
 #include "mt8173-pm-domains.h"
@@ -67,9 +74,28 @@ struct scpsys_domain {
 	int num_subsys_clks;
 	struct clk_bulk_data *subsys_clks;
 	struct regulator *supply;
+	/* Mixed HWV state is serialized by genpd; faulted votes retain resources. */
+	struct regmap *hwv_base;
+	bool hwv_supply_held;
+	bool hwv_clks_held;
+	bool hwv_lp_held;
+	bool hwv_on;
+	bool hwv_faulted;
+	/* Stage 93: genpd's own system-sleep prepare, saved before the guards. */
+	int (*genpd_sleep_prepare)(struct device *dev);
+	bool display_on;
+	bool display_supply_held;
+	bool display_clks_held;
+	bool display_subsys_held;
+	bool boot_retained;
 };
 
 struct scpsys {
+	/* Monotonic fault latch: a failed child startup must also pin its parent. */
+	bool display_faulted;
+	bool retain_boot;
+	bool boot_on_adoption;
+	bool boot_acquisition_started;
 	struct device *dev;
 	struct regmap *base;
 	const struct scpsys_soc_data *soc_data;
@@ -78,6 +104,26 @@ struct scpsys {
 	struct genpd_onecell_data pd_data;
 	struct generic_pm_domain *domains[];
 };
+
+static bool mt6878_boot_power_failed;
+
+/*
+ * Stage 82: the adopted DISP domain gets its real OFF/ON callbacks, but OFF
+ * is refused until this is set at runtime, so boot matches merged81.
+ */
+static bool disp_power_cycle = true;	/* Stage 86b: default on */
+module_param(disp_power_cycle, bool, 0644);
+MODULE_PARM_DESC(disp_power_cycle, "Allow the adopted MT6878 DISP domain to power off");
+
+/*
+ * Stage 93: let system suspend (s2idle) pass the adopted DISP domain. Only
+ * genpd's prepare/complete run; the noirq phase calls the drivers' own noirq
+ * callbacks and never powers DISP off or on, so DISP power stays under the
+ * validated runtime cycle (Stage 86b). Off by default = Stage 91 behaviour.
+ */
+static bool disp_system_sleep;
+module_param(disp_system_sleep, bool, 0644);
+MODULE_PARM_DESC(disp_system_sleep, "Stage 93: allow system suspend past the MT6878 DISP domain (noirq leaves DISP power alone)");
 
 #define to_scpsys_domain(gpd) container_of(gpd, struct scpsys_domain, genpd)
 
@@ -123,6 +169,236 @@ static bool scpsys_hwv_domain_is_enable_done(struct scpsys_domain *pd)
 
 	/* Enable is done when the bit is set in DONE and EN, cleared in SET_STA */
 	return (val[0] & mask) && (val[1] & mask) && !(val[2] & mask);
+}
+
+static int scpsys_regulator_enable(struct regulator *supply);
+static int scpsys_regulator_disable(struct regulator *supply);
+
+static enum scpsys_mtcmos_type
+scpsys_domain_type(const struct scpsys_soc_data *soc, u32 id)
+{
+	bool direct, voted;
+
+	if (soc->type != SCPSYS_MTCMOS_TYPE_MIXED)
+		return soc->type;
+	direct = id < soc->num_domains && soc->domains_data[id].sta_mask;
+	voted = id < soc->num_hwv_domains && soc->hwv_domains_data[id].name;
+	if (direct == voted)
+		return SCPSYS_MTCMOS_TYPE_MAX;
+	return direct ? SCPSYS_MTCMOS_TYPE_DIRECT_CTL : SCPSYS_MTCMOS_TYPE_HW_VOTER;
+}
+
+static bool scpsys_domain_parent_valid(const struct scpsys_soc_data *soc,
+				       u32 id, u32 parent)
+{
+	u32 expected = U32_MAX;
+	unsigned int i;
+
+	for (i = 0; i < soc->num_parents; i++)
+		if (soc->parents[i].child == id)
+			expected = soc->parents[i].parent;
+	return parent == expected;
+}
+
+static bool scpsys_domain_hierarchy_complete(struct scpsys *scpsys)
+{
+	const struct scpsys_soc_data *soc = scpsys->soc_data;
+	unsigned int i;
+
+	for (i = 0; i < soc->num_parents; i++) {
+		u32 parent = soc->parents[i].parent, child = soc->parents[i].child;
+
+		if (parent >= scpsys->pd_data.num_domains ||
+		    child >= scpsys->pd_data.num_domains ||
+		    !scpsys->domains[parent] || !scpsys->domains[child])
+			return false;
+	}
+	return true;
+}
+
+/* Propagate regmap errors instead of treating an unreadable bank as idle/off. */
+static int scpsys_mixed_hwv_status(struct scpsys_domain *pd, bool on)
+{
+	const struct scpsys_hwv_domain_data *hwv = pd->hwv_data;
+	u32 regs[3] = { hwv->done, on ? hwv->en : hwv->clr_sta, hwv->set_sta };
+	u32 values[3], mask = BIT(hwv->setclr_bit);
+	int ret;
+
+	ret = regmap_multi_reg_read(pd->hwv_base, regs, values, on ? 3 : 2);
+	if (ret)
+		return ret;
+	return (values[0] & mask) &&
+		(on ? (values[1] & mask) && !(values[2] & mask) : !(values[1] & mask));
+}
+
+static int scpsys_require_off(struct scpsys_domain *pd)
+{
+	u32 values[5], mask;
+	int ret;
+
+	if (pd->hwv_data) {
+		const struct scpsys_hwv_domain_data *hwv = pd->hwv_data;
+		u32 regs[5] = { hwv->done, hwv->set, hwv->en, hwv->set_sta, hwv->clr_sta };
+
+		ret = regmap_multi_reg_read(pd->hwv_base, regs, values, ARRAY_SIZE(regs));
+		if (ret)
+			return ret;
+		mask = BIT(hwv->setclr_bit);
+		if (!(values[0] & mask) ||
+		    ((values[1] | values[2] | values[3] | values[4]) & mask))
+			return -EBUSY;
+		return 0;
+	}
+
+	ret = regmap_read(pd->scpsys->base, pd->data->ctl_offs, &values[0]);
+	if (ret)
+		return ret;
+	ret = regmap_read(pd->scpsys->base, pd->data->pwr_sta_offs, &values[1]);
+	if (ret)
+		return ret;
+	ret = regmap_read(pd->scpsys->base, pd->data->pwr_sta2nd_offs, &values[2]);
+	if (ret)
+		return ret;
+	mask = pd->data->sta2nd_mask ?: pd->data->sta_mask;
+	if ((values[0] & (PWR_ON_BIT | PWR_ON_2ND_BIT)) ||
+	    (values[1] & pd->data->sta_mask) || (values[2] & mask))
+		return -EBUSY;
+	return 0;
+}
+
+static int scpsys_mixed_hwv_vote(struct scpsys_domain *pd, bool on, bool *issued)
+{
+	const struct scpsys_hwv_domain_data *hwv = pd->hwv_data;
+	u32 mask = BIT(hwv->setclr_bit), value, offset = on ? hwv->set : hwv->clr;
+	int ret, status;
+
+	*issued = false;
+	ret = regmap_read_poll_timeout(pd->hwv_base, hwv->done, value, value & mask,
+				       MTK_HWV_POLL_DELAY_US, MTK_HWV_POLL_TIMEOUT);
+	if (ret)
+		return ret;
+	/* A transport error cannot prove that the write did not reach hardware. */
+	*issued = true;
+	ret = regmap_write(pd->hwv_base, offset, mask);
+	if (ret)
+		return ret;
+	ret = regmap_read_poll_timeout(pd->hwv_base, offset, value,
+				       on ? value & mask : !(value & mask),
+				       MTK_HWV_PREPARE_DELAY_US, MTK_HWV_PREPARE_TIMEOUT);
+	if (ret)
+		return ret;
+	if (!on)
+		usleep_range(100, 110);
+	ret = read_poll_timeout(scpsys_mixed_hwv_status, status, status != 0,
+				MTK_HWV_POLL_DELAY_US, MTK_HWV_POLL_TIMEOUT, false, pd, on);
+	return ret ?: (status < 0 ? status : 0);
+}
+
+static void scpsys_mixed_hwv_drop_lp(struct scpsys_domain *pd)
+{
+	if (pd->hwv_lp_held) {
+		clk_bulk_disable_unprepare(pd->num_subsys_clks, pd->subsys_clks);
+		pd->hwv_lp_held = false;
+	}
+}
+
+static void scpsys_mixed_hwv_drop_resources(struct scpsys_domain *pd)
+{
+	scpsys_mixed_hwv_drop_lp(pd);
+	if (pd->hwv_clks_held) {
+		clk_bulk_disable_unprepare(pd->num_clks, pd->clks);
+		pd->hwv_clks_held = false;
+	}
+	if (pd->hwv_supply_held) {
+		scpsys_regulator_disable(pd->supply);
+		pd->hwv_supply_held = false;
+	}
+}
+
+static int scpsys_mixed_hwv_power_on(struct generic_pm_domain *genpd)
+{
+	struct scpsys_domain *pd = container_of(genpd, struct scpsys_domain, genpd);
+	bool issued, rollback_issued;
+	int ret, rollback;
+
+	if (READ_ONCE(pd->scpsys->display_faulted))
+		return -EIO;
+	if (pd->hwv_faulted)
+		return -EIO;
+	if (pd->hwv_on)
+		return 0;
+	ret = scpsys_regulator_enable(pd->supply);
+	if (ret)
+		return ret;
+	pd->hwv_supply_held = true;
+	ret = clk_bulk_prepare_enable(pd->num_clks, pd->clks);
+	if (ret)
+		goto drop_resources;
+	pd->hwv_clks_held = true;
+	ret = clk_bulk_prepare_enable(pd->num_subsys_clks, pd->subsys_clks);
+	if (ret)
+		goto drop_resources;
+	pd->hwv_lp_held = true;
+	ret = scpsys_mixed_hwv_vote(pd, true, &issued);
+	if (ret) {
+		if (issued) {
+			rollback = scpsys_mixed_hwv_vote(pd, false, &rollback_issued);
+			if (rollback) {
+				pd->hwv_faulted = true;
+				dev_err(pd->scpsys->dev, "HWV rollback failed; retaining resources\n");
+				return ret;
+			}
+		}
+		goto drop_resources;
+	}
+	pd->hwv_on = true;
+	scpsys_mixed_hwv_drop_lp(pd);
+	return 0;
+
+drop_resources:
+	scpsys_mixed_hwv_drop_resources(pd);
+	return ret;
+}
+
+static int scpsys_mixed_hwv_power_off(struct generic_pm_domain *genpd)
+{
+	struct scpsys_domain *pd = container_of(genpd, struct scpsys_domain, genpd);
+	bool issued, rollback_issued;
+	int ret, rollback;
+
+	if (READ_ONCE(pd->scpsys->display_faulted))
+		return -EIO;
+	if (!pd->hwv_supply_held && !pd->hwv_clks_held)
+		return 0;
+	if (!pd->hwv_lp_held) {
+		ret = clk_bulk_prepare_enable(pd->num_subsys_clks, pd->subsys_clks);
+		if (ret)
+			return ret;
+		pd->hwv_lp_held = true;
+	}
+	ret = scpsys_mixed_hwv_vote(pd, false, &issued);
+	if (ret) {
+		if (!issued) {
+			if (!pd->hwv_faulted)
+				scpsys_mixed_hwv_drop_lp(pd);
+			return ret;
+		}
+		rollback = scpsys_mixed_hwv_vote(pd, true, &rollback_issued);
+		if (rollback) {
+			pd->hwv_faulted = true;
+			pd->hwv_on = false;
+			dev_err(pd->scpsys->dev, "HWV restore failed; retaining resources\n");
+			return ret;
+		}
+		pd->hwv_faulted = false;
+		pd->hwv_on = true;
+		scpsys_mixed_hwv_drop_lp(pd);
+		return ret;
+	}
+	pd->hwv_on = false;
+	pd->hwv_faulted = false;
+	scpsys_mixed_hwv_drop_resources(pd);
+	return 0;
 }
 
 static int scpsys_sec_infra_power_on(bool on)
@@ -613,6 +889,451 @@ static void scpsys_modem_pwrseq_off(struct scpsys_domain *pd)
 		regmap_clear_bits(scpsys->base, pd->data->ctl_offs, PWR_RST_B_BIT);
 }
 
+/* MT6878 native DISP only: failures retain resources until reboot. */
+static int scpsys_display_fault(struct scpsys_domain *pd, int ret)
+{
+	WRITE_ONCE(pd->scpsys->display_faulted, true);
+	dev_err(pd->scpsys->dev, "native DISP failed (%d); hierarchy retained until reboot\n", ret);
+	return ret;
+}
+
+static int scpsys_display_gates(struct scpsys_domain *pd, bool idle)
+{
+	int i, ret;
+
+	if (pd->num_subsys_clks != 2)
+		return -EINVAL;
+	for (i = 0; i < pd->num_subsys_clks; i++) {
+		ret = mt6878_display_gates_check(pd->subsys_clks[i].clk, i, idle);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int scpsys_boot_hwv_state(struct scpsys_domain *pd, bool *voted)
+{
+	const struct scpsys_hwv_domain_data *hwv = pd->hwv_data;
+	u32 regs[] = { hwv->done, hwv->set, hwv->en, hwv->set_sta, hwv->clr_sta };
+	u32 values[ARRAY_SIZE(regs)], mask = BIT(hwv->setclr_bit);
+	int ret;
+
+	ret = regmap_multi_reg_read(pd->hwv_base, regs, values, ARRAY_SIZE(regs));
+	if (ret)
+		return ret;
+	if (!(values[0] & mask) || ((values[1] ^ values[2]) & mask) ||
+	    ((values[3] | values[4]) & mask))
+		return -EHOSTDOWN;
+
+	*voted = values[2] & mask;
+	return 0;
+}
+
+static int scpsys_boot_check(struct scpsys_domain *pd, bool allow_unvoted)
+{
+	const struct scpsys_bus_prot_data *bpd;
+	u32 value, required, blocked, sta_mask;
+	bool voted;
+	int ret;
+
+	if (pd->hwv_data) {
+		ret = scpsys_boot_hwv_state(pd, &voted);
+		if (ret)
+			return ret;
+		return voted || allow_unvoted ? 0 : -EHOSTDOWN;
+	}
+
+	required = PWR_RST_B_BIT | PWR_ON_BIT | PWR_ON_2ND_BIT |
+		   pd->data->sta_mask | pd->data->sta2nd_mask;
+	blocked = PWR_ISO_BIT | PWR_CLK_DIS_BIT | pd->data->sram_pdn_bits |
+		  pd->data->sram_pdn_ack_bits;
+	ret = regmap_read(pd->scpsys->base, pd->data->ctl_offs, &value);
+	if (ret)
+		return ret;
+	if ((value & (required | blocked)) != required)
+		return -EHOSTDOWN;
+
+	bpd = &pd->data->bp_cfg[0];
+	sta_mask = bpd->bus_prot_sta_mask;
+	if (pd->scpsys->boot_on_adoption) {
+		/* MT6878 DISP protection request lives in INFRACFG. */
+		ret = regmap_read(scpsys_bus_protect_get_regmap(pd, bpd), 0x0c10, &value);
+		if (ret)
+			return ret;
+		if (value & bpd->bus_prot_set_clr_mask)
+			return -EBUSY;
+
+		/* Trial exception for the observed retained-LK status only. */
+		sta_mask &= ~BIT(18);
+	}
+	ret = regmap_read(scpsys_bus_protect_get_sta_regmap(pd, bpd),
+			  bpd->bus_prot_sta, &value);
+	if (ret)
+		return ret;
+	return value & sta_mask ? -EBUSY : 0;
+}
+
+static int scpsys_boot_is_on(struct scpsys_domain *pd)
+{
+	return scpsys_boot_check(pd, false);
+}
+
+/* Called only after the retained clocks and failure latch are armed. */
+static int scpsys_adopt_boot_hwv(struct scpsys_domain *pd)
+{
+	const struct scpsys_hwv_domain_data *hwv = pd->hwv_data;
+	u32 value, mask = BIT(hwv->setclr_bit);
+	bool voted;
+	int ret, status;
+
+	ret = scpsys_boot_hwv_state(pd, &voted);
+	if (ret || voted)
+		return ret;
+
+	ret = regmap_write(pd->hwv_base, hwv->set, mask);
+	if (ret)
+		return ret;
+	ret = regmap_read_poll_timeout(pd->hwv_base, hwv->set, value, value & mask,
+				       MTK_HWV_PREPARE_DELAY_US, MTK_HWV_PREPARE_TIMEOUT);
+	if (ret)
+		return ret;
+
+	ret = read_poll_timeout(scpsys_mixed_hwv_status, status, status != 0,
+				MTK_HWV_POLL_DELAY_US, MTK_HWV_POLL_TIMEOUT,
+				false, pd, true);
+	return ret ?: (status < 0 ? status : 0);
+}
+
+static int scpsys_boot_power_on(struct generic_pm_domain *genpd)
+{
+	struct scpsys_domain *pd = to_scpsys_domain(genpd);
+
+	if (READ_ONCE(pd->scpsys->display_faulted))
+		return -EIO;
+	return scpsys_boot_is_on(pd);
+}
+
+static int scpsys_boot_power_off(struct generic_pm_domain *genpd)
+{
+	return -EBUSY;
+}
+
+static bool scpsys_clock_is_boot_held(struct clk *clk)
+{
+	struct clk_hw *hw = __clk_get_hw(clk);
+
+	return hw && (clk_hw_get_flags(hw) & CLK_IS_CRITICAL) &&
+	       clk_hw_is_prepared(hw) && __clk_is_enabled(clk);
+}
+
+static int scpsys_display_power_on(struct generic_pm_domain *genpd);
+static int scpsys_display_power_off(struct generic_pm_domain *genpd);
+
+static int scpsys_retain_boot(struct scpsys_domain *pd)
+{
+	unsigned int vote = pd->hwv_data ? CLK_MT6878_MMINFRA_VOTE : CLK_MT6878_DISP_VOTE;
+	unsigned int i;
+	int ret;
+
+	/* The native binding has no supply, avoiding regulator state changes. */
+	if (pd->supply || pd->num_clks != 1)
+		return -EINVAL;
+	ret = mt6878_display_vote_check_boot(pd->clks[0].clk, vote);
+	if (ret)
+		return ret;
+	ret = scpsys_boot_check(pd, pd->scpsys->boot_on_adoption);
+	if (ret)
+		return ret;
+	if (!scpsys_clock_is_boot_held(pd->clks[0].clk))
+		return -EHOSTDOWN;
+	if (pd->data) {
+		ret = scpsys_display_gates(pd, false);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < pd->num_subsys_clks; i++) {
+		/*
+		 * LK never uses MDP, so MDP_SMI0 is gated at boot (Stage 61,
+		 * MDP CG 0x1f000100 = 0xffffffff). Adoption ungates such a
+		 * subsystem gate below instead of requiring a boot hold.
+		 */
+		if (!scpsys_clock_is_boot_held(pd->subsys_clks[i].clk) &&
+		    !pd->scpsys->boot_on_adoption)
+			return -EHOSTDOWN;
+	}
+
+	/* After this point a failed adoption retains handles until reboot. */
+	pd->boot_retained = true;
+	pd->scpsys->boot_acquisition_started = true;
+	ret = clk_bulk_prepare_enable(pd->num_clks, pd->clks);
+	if (ret)
+		goto fault;
+	if (pd->hwv_data)
+		pd->hwv_clks_held = true;
+	else
+		pd->display_clks_held = true;
+
+	ret = clk_bulk_prepare_enable(pd->num_subsys_clks, pd->subsys_clks);
+	if (ret)
+		goto fault;
+	if (pd->scpsys->boot_on_adoption && pd->hwv_data) {
+		ret = scpsys_adopt_boot_hwv(pd);
+		if (ret)
+			goto fault;
+	}
+	ret = scpsys_boot_is_on(pd);
+	if (ret)
+		goto fault;
+
+	if (pd->hwv_data) {
+		pd->hwv_supply_held = true;
+		pd->hwv_on = true;
+	} else {
+		pd->display_supply_held = true;
+		pd->display_subsys_held = true;
+		pd->display_on = true;
+	}
+	if (pd->hwv_data || !pd->data) {
+		pd->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
+		pd->genpd.power_on = scpsys_boot_power_on;
+		pd->genpd.power_off = scpsys_boot_power_off;
+	} else {
+		/* Stage 82: real DISP callbacks; OFF gated by disp_power_cycle. */
+		pd->genpd.power_on = scpsys_display_power_on;
+		pd->genpd.power_off = scpsys_display_power_off;
+		/*
+		 * Stage 84b: sync_state never runs for this provider (the DSC node
+		 * is a DT consumer without a bound driver), so genpd's boot stay_on
+		 * would pin DISP on forever. disp_power_cycle (default off) already
+		 * refuses OFF until enabled at runtime.
+		 */
+		pd->genpd.flags |= GENPD_FLAG_NO_STAY_ON;
+	}
+	return 0;
+
+fault:
+	WRITE_ONCE(pd->scpsys->display_faulted, true);
+	WRITE_ONCE(mt6878_boot_power_failed, true);
+	return ret;
+}
+
+static int scpsys_display_poll(struct scpsys_domain *pd, u32 mask, u32 expected)
+{
+	u32 val;
+
+	return regmap_read_poll_timeout(pd->scpsys->base, pd->data->ctl_offs,
+					val, (val & mask) == expected,
+					MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT);
+}
+
+static int scpsys_display_update(struct scpsys_domain *pd, u32 mask, u32 value)
+{
+	return regmap_update_bits(pd->scpsys->base, pd->data->ctl_offs, mask, value);
+}
+
+/* Only the fixed MT6878 DISP table uses these callbacks. */
+static int scpsys_display_bus(struct scpsys_domain *pd, bool protect)
+{
+	const struct scpsys_bus_prot_data *bpd = &pd->data->bp_cfg[0];
+	struct regmap *map = scpsys_bus_protect_get_regmap(pd, bpd);
+	struct regmap *sta = scpsys_bus_protect_get_sta_regmap(pd, bpd);
+	u32 val;
+	int ret;
+
+	ret = regmap_write(map, protect ? bpd->bus_prot_set : bpd->bus_prot_clr,
+			   bpd->bus_prot_set_clr_mask);
+	/* The vendor DISP table deliberately omits the clear ACK. */
+	if (ret || !protect)
+		return ret;
+	return regmap_read_poll_timeout(sta, bpd->bus_prot_sta, val,
+					(val & bpd->bus_prot_sta_mask) == bpd->bus_prot_sta_mask,
+					MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT);
+}
+
+static int scpsys_display_sram(struct scpsys_domain *pd, bool on)
+{
+	u32 bits = pd->data->sram_pdn_bits;
+	int ret;
+
+	ret = scpsys_display_update(pd, bits, on ? 0 : bits);
+	if (ret)
+		return ret;
+	bits = pd->data->sram_pdn_ack_bits;
+	return scpsys_display_poll(pd, bits, on ? 0 : bits);
+}
+
+/*
+ * Stage 85: LK leaves every display SMI larb port in IOMMU bypass, and the
+ * native scanout pool relies on it. A DISP power cycle resets NON_SEC_CON
+ * (0x380 + 4 * port) bit 0 (MMU_EN) to 1. Restore bypass after power-on.
+ */
+static void scpsys_display_larb_bypass(struct scpsys_domain *pd)
+{
+	static const struct { phys_addr_t base; unsigned int ports; } larbs[] = {
+		{ 0x1401e000, 7 }, { 0x1401f000, 6 },
+	};
+	unsigned int i, p;
+
+	for (i = 0; i < ARRAY_SIZE(larbs); i++) {
+		void __iomem *base = ioremap(larbs[i].base, 0x400);
+
+		if (!base)
+			continue;
+		for (p = 0; p < larbs[i].ports; p++)
+			writel(0, base + 0x380 + 4 * p);
+		iounmap(base);
+	}
+	dev_info(pd->scpsys->dev, "Stage 85: larb0/larb1 ports restored to bypass\n");
+}
+
+static int scpsys_display_power_on(struct generic_pm_domain *genpd)
+{
+	struct scpsys_domain *pd = to_scpsys_domain(genpd);
+	u32 ack = pd->data->sta_mask | pd->data->sta2nd_mask;
+	int ret;
+
+	if (READ_ONCE(pd->scpsys->display_faulted))
+		return -EIO;
+	if (pd->display_on)
+		return 0;
+	ret = scpsys_display_gates(pd, true);
+	if (ret)
+		return scpsys_display_fault(pd, ret);
+	ret = scpsys_regulator_enable(pd->supply);
+	if (ret)
+		return ret;
+	pd->display_supply_held = true;
+	ret = clk_bulk_prepare_enable(pd->num_clks, pd->clks);
+	if (ret)
+		goto fault;
+	pd->display_clks_held = true;
+	ret = scpsys_display_update(pd, PWR_ON_BIT, PWR_ON_BIT);
+	if (ret)
+		goto fault;
+	ret = scpsys_display_update(pd, PWR_ON_2ND_BIT, PWR_ON_2ND_BIT);
+	if (ret)
+		goto fault;
+	ret = scpsys_display_poll(pd, ack, ack);
+	if (ret)
+		goto fault;
+	ret = scpsys_display_update(pd, PWR_CLK_DIS_BIT, 0);
+	if (ret)
+		goto fault;
+	ret = scpsys_display_update(pd, PWR_ISO_BIT, 0);
+	if (ret)
+		goto fault;
+	ret = scpsys_display_update(pd, PWR_RST_B_BIT, PWR_RST_B_BIT);
+	if (ret)
+		goto fault;
+	ret = clk_bulk_prepare_enable(pd->num_subsys_clks, pd->subsys_clks);
+	if (ret)
+		goto fault;
+	pd->display_subsys_held = true;
+	ret = scpsys_display_sram(pd, true);
+	if (ret)
+		goto fault;
+	ret = scpsys_display_bus(pd, false);
+	if (ret)
+		goto fault;
+	pd->display_on = true;
+	if (pd->boot_retained) {
+		/* The vendor DISP CLR has no ACK wait; Android saw it clear in ~7 ms. */
+		usleep_range(10000, 12000);
+		scpsys_display_larb_bypass(pd);
+		/* Stage 86: re-open MMSYS (firmware display-VA) and re-translate RDMA0. */
+		mt6878_disp_iommu_reapply();
+		dev_info(pd->scpsys->dev, "Stage 82: DISP powered on\n");
+	}
+	return 0;
+
+fault:
+	return scpsys_display_fault(pd, ret);
+}
+
+static int scpsys_display_power_off(struct generic_pm_domain *genpd)
+{
+	struct scpsys_domain *pd = to_scpsys_domain(genpd);
+	u32 ack = pd->data->sta_mask | pd->data->sta2nd_mask;
+	int ret;
+
+	if (READ_ONCE(pd->scpsys->display_faulted))
+		return -EIO;
+	if (pd->boot_retained && pd->display_on) {
+		int held;
+
+		if (!READ_ONCE(disp_power_cycle))
+			return -EBUSY;
+		/*
+		 * Stage 86b: after a power cycle the MMSYS crossbar stays locked
+		 * until the display-VA re-run, which needs translated scanout.
+		 * Never power off before the boot-time attach has passed.
+		 */
+		if (!mt6878_disp_iommu_attached())
+			return -EBUSY;
+		/* Refuse before any hardware access unless only our SMI gates remain. */
+		held = mt6878_display_gates_held(pd->subsys_clks[0].clk, false);
+		if (held != pd->num_subsys_clks) {
+			dev_info(pd->scpsys->dev, "Stage 82: DISP off refused, %d gates held (need %u)\n",
+				 held, pd->num_subsys_clks);
+			mt6878_display_gates_held(pd->subsys_clks[0].clk, true);
+			return -EBUSY;
+		}
+		dev_info(pd->scpsys->dev, "Stage 82: DISP power off\n");
+	}
+	ret = scpsys_display_gates(pd, !pd->display_on);
+	if (ret)
+		goto fault;
+	if (!pd->display_on)
+		return 0;
+	ret = scpsys_display_bus(pd, true);
+	if (ret)
+		goto fault;
+	ret = scpsys_display_sram(pd, false);
+	if (ret)
+		goto fault;
+	clk_bulk_disable_unprepare(pd->num_subsys_clks, pd->subsys_clks);
+	pd->display_subsys_held = false;
+	/* Void unprepare cannot report a failed close: consult provider state. */
+	ret = scpsys_display_gates(pd, true);
+	if (ret)
+		goto fault;
+	if (pd->boot_retained) {
+		ret = mt6878_display_gates_power_lost(pd->subsys_clks[0].clk);
+		if (ret)
+			goto fault;
+	}
+	ret = scpsys_display_update(pd, PWR_ISO_BIT, PWR_ISO_BIT);
+	if (ret)
+		goto fault;
+	ret = scpsys_display_update(pd, PWR_CLK_DIS_BIT, PWR_CLK_DIS_BIT);
+	if (ret)
+		goto fault;
+	ret = scpsys_display_update(pd, PWR_RST_B_BIT, 0);
+	if (ret)
+		goto fault;
+	ret = scpsys_display_update(pd, PWR_ON_2ND_BIT, 0);
+	if (ret)
+		goto fault;
+	ret = scpsys_display_update(pd, PWR_ON_BIT, 0);
+	if (ret)
+		goto fault;
+	/* Both ACKs must be clear; one missing ACK is not a powered-off domain. */
+	ret = scpsys_display_poll(pd, ack, 0);
+	if (ret)
+		goto fault;
+	clk_bulk_disable_unprepare(pd->num_clks, pd->clks);
+	pd->display_clks_held = false;
+	ret = scpsys_regulator_disable(pd->supply);
+	if (ret)
+		goto fault;
+	pd->display_supply_held = false;
+	pd->display_on = false;
+	return 0;
+
+fault:
+	return scpsys_display_fault(pd, ret);
+}
+
 static int scpsys_power_on(struct generic_pm_domain *genpd)
 {
 	struct scpsys_domain *pd = container_of(genpd, struct scpsys_domain, genpd);
@@ -741,6 +1462,106 @@ static int scpsys_power_off(struct generic_pm_domain *genpd)
 	return scpsys_power_off_internal(pd);
 }
 
+/* Runtime-PM consumers must pass this even when genpd still reports ON. */
+static int scpsys_display_start(struct device *dev)
+{
+	struct scpsys_domain *pd;
+
+	if (!dev->pm_domain)
+		return -EINVAL;
+	pd = to_scpsys_domain(pd_to_genpd(dev->pm_domain));
+	if (READ_ONCE(pd->scpsys->display_faulted) || READ_ONCE(pd->hwv_faulted))
+		return -EIO;
+	if (pd->hwv_data)
+		return READ_ONCE(pd->hwv_on) && READ_ONCE(pd->hwv_supply_held) &&
+			READ_ONCE(pd->hwv_clks_held) ? 0 : -EHOSTDOWN;
+	return READ_ONCE(pd->display_on) && READ_ONCE(pd->display_supply_held) &&
+		READ_ONCE(pd->display_clks_held) && READ_ONCE(pd->display_subsys_held) ?
+		0 : -EHOSTDOWN;
+}
+
+/* Always succeed: a failed stop would call the driver's resume without start. */
+static int scpsys_display_stop(struct device *dev)
+{
+	return 0;
+}
+
+static int scpsys_display_sleep_check(struct device *dev, struct scpsys_domain **out)
+{
+	struct scpsys_domain *pd;
+
+	if (!dev->pm_domain)
+		return -EINVAL;
+	pd = to_scpsys_domain(pd_to_genpd(dev->pm_domain));
+	if (READ_ONCE(pd->scpsys->display_faulted) || READ_ONCE(pd->hwv_faulted))
+		return -EIO;
+	if (out)
+		*out = pd;
+	return 0;
+}
+
+/* Hibernation (and system sleep unless disp_system_sleep) stays refused. */
+static int scpsys_display_sleep_refuse(struct device *dev)
+{
+	int ret = scpsys_display_sleep_check(dev, NULL);
+
+	return ret ? ret : -EOPNOTSUPP;
+}
+
+static int scpsys_display_sleep_prepare(struct device *dev)
+{
+	struct scpsys_domain *pd;
+	int ret = scpsys_display_sleep_check(dev, &pd);
+
+	if (ret)
+		return ret;
+	if (!READ_ONCE(disp_system_sleep) || !pd->genpd_sleep_prepare)
+		return -EOPNOTSUPP;
+	return pd->genpd_sleep_prepare(dev);
+}
+
+/* Reached only after prepare passed: no genpd power transition here. */
+static int scpsys_display_sleep_suspend_noirq(struct device *dev)
+{
+	int ret = scpsys_display_sleep_check(dev, NULL);
+
+	return ret ? ret : pm_generic_suspend_noirq(dev);
+}
+
+static int scpsys_display_sleep_resume_noirq(struct device *dev)
+{
+	return pm_generic_resume_noirq(dev);
+}
+
+static int scpsys_display_attach(struct generic_pm_domain *genpd, struct device *dev)
+{
+	struct scpsys_domain *pd = to_scpsys_domain(genpd);
+
+#ifdef CONFIG_PM_SLEEP
+	/* Syscore bypasses the system-sleep prepare refusal. */
+	if (dev->power.syscore)
+		return -EOPNOTSUPP;
+#endif
+	return READ_ONCE(pd->scpsys->display_faulted) || READ_ONCE(pd->hwv_faulted) ?
+		-EIO : 0;
+}
+
+static void scpsys_display_install_guards(struct scpsys_domain *pd)
+{
+	pd->genpd.attach_dev = scpsys_display_attach;
+	pd->genpd.dev_ops.start = scpsys_display_start;
+	pd->genpd.dev_ops.stop = scpsys_display_stop;
+	/* Keep genpd's runtime callbacks: its identity checks compare their address. */
+	pd->genpd_sleep_prepare = pd->genpd.domain.ops.prepare;
+	pd->genpd.domain.ops.prepare = scpsys_display_sleep_prepare;
+	pd->genpd.domain.ops.suspend_noirq = scpsys_display_sleep_suspend_noirq;
+	pd->genpd.domain.ops.resume_noirq = scpsys_display_sleep_resume_noirq;
+	pd->genpd.domain.ops.freeze_noirq = scpsys_display_sleep_refuse;
+	pd->genpd.domain.ops.thaw_noirq = scpsys_display_sleep_refuse;
+	pd->genpd.domain.ops.poweroff_noirq = scpsys_display_sleep_refuse;
+	pd->genpd.domain.ops.restore_noirq = scpsys_display_sleep_refuse;
+}
+
 static struct
 generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_node *node)
 {
@@ -749,6 +1570,8 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 	struct scpsys_domain *pd;
 	struct property *prop;
 	const char *clk_name;
+	bool subsys_seen = false;
+	enum scpsys_mtcmos_type type;
 	int i, ret, num_clks;
 	struct clk *clk;
 	int clk_ind = 0;
@@ -761,7 +1584,19 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 		return ERR_PTR(-EINVAL);
 	}
 
-	switch (scpsys->soc_data->type) {
+	type = scpsys_domain_type(scpsys->soc_data, id);
+	if (scpsys->soc_data->type == SCPSYS_MTCMOS_TYPE_MIXED) {
+		struct device_node *parent = of_get_parent(node);
+		u32 parent_id = U32_MAX;
+
+		if (parent != scpsys->dev->of_node)
+			of_property_read_u32(parent, "reg", &parent_id);
+		of_node_put(parent);
+		if (!scpsys_domain_parent_valid(scpsys->soc_data, id, parent_id))
+			return ERR_PTR(-EINVAL);
+	}
+
+	switch (type) {
 	case SCPSYS_MTCMOS_TYPE_DIRECT_CTL:
 		if (id >= scpsys->soc_data->num_domains) {
 			dev_err(scpsys->dev, "%pOF: invalid domain id %d\n", node, id);
@@ -798,6 +1633,14 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 	pd->data = domain_data;
 	pd->hwv_data = hwv_domain_data;
 	pd->scpsys = scpsys;
+	if (scpsys->soc_data->type == SCPSYS_MTCMOS_TYPE_MIXED && hwv_domain_data) {
+		pd->hwv_base = syscon_regmap_lookup_by_phandle(scpsys->dev->of_node,
+							       "mediatek,hw-voter");
+		if (IS_ERR(pd->hwv_base))
+			return ERR_CAST(pd->hwv_base);
+		if (pd->hwv_base == scpsys->base)
+			return ERR_PTR(-EINVAL);
+	}
 
 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_DOMAIN_SUPPLY)) {
 		pd->supply = devm_of_regulator_get_optional(scpsys->dev, node, "domain");
@@ -808,17 +1651,30 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 	}
 
 	num_clks = of_clk_get_parent_count(node);
+	if (scpsys->soc_data->type == SCPSYS_MTCMOS_TYPE_MIXED &&
+	    (num_clks <= 0 || of_property_count_strings(node, "clock-names") != num_clks))
+		return ERR_PTR(-EINVAL);
 	if (num_clks > 0) {
 		/* Calculate number of subsys_clks */
 		of_property_for_each_string(node, "clock-names", prop, clk_name) {
 			char *subsys;
 
 			subsys = strchr(clk_name, '-');
-			if (subsys)
+			if (subsys) {
 				pd->num_subsys_clks++;
-			else
+				subsys_seen = true;
+			} else {
+				if (subsys_seen &&
+				    scpsys->soc_data->type == SCPSYS_MTCMOS_TYPE_MIXED)
+					return ERR_PTR(-EINVAL);
 				pd->num_clks++;
+			}
 		}
+
+		if (scpsys->soc_data->type == SCPSYS_MTCMOS_TYPE_MIXED &&
+		    (!pd->num_clks || (domain_data &&
+		     pd->num_subsys_clks < domain_data->min_subsys_clks)))
+			return ERR_PTR(-EINVAL);
 
 		pd->clks = devm_kcalloc(scpsys->dev, pd->num_clks, sizeof(*pd->clks), GFP_KERNEL);
 		if (!pd->clks)
@@ -870,9 +1726,22 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 	else
 		pd->genpd.name = node->name;
 
-	if (scpsys->soc_data->type == SCPSYS_MTCMOS_TYPE_DIRECT_CTL) {
-		pd->genpd.power_off = scpsys_power_off;
-		pd->genpd.power_on = scpsys_power_on;
+	if (type == SCPSYS_MTCMOS_TYPE_DIRECT_CTL) {
+		if (scpsys->soc_data == &mt6878_display_scpsys_data) {
+			if (!scpsys->retain_boot) {
+				ret = scpsys_display_gates(pd, true);
+				if (ret)
+					goto err_put_subsys_clocks;
+			}
+			pd->genpd.power_off = scpsys_display_power_off;
+			pd->genpd.power_on = scpsys_display_power_on;
+		} else {
+			pd->genpd.power_off = scpsys_power_off;
+			pd->genpd.power_on = scpsys_power_on;
+		}
+	} else if (pd->hwv_base) {
+		pd->genpd.power_off = scpsys_mixed_hwv_power_off;
+		pd->genpd.power_on = scpsys_mixed_hwv_power_on;
 	} else {
 		pd->genpd.power_off = scpsys_hwv_power_off;
 		pd->genpd.power_on = scpsys_hwv_power_on;
@@ -887,7 +1756,17 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 	 * software.  The unused domains will be switched off during
 	 * late_init time.
 	 */
-	if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF)) {
+	if (scpsys->retain_boot) {
+		ret = scpsys_retain_boot(pd);
+		if (ret)
+			goto err_put_subsys_clocks;
+	} else if (MTK_SCPD_CAPS(pd, MTK_SCPD_REQUIRE_OFF)) {
+		ret = scpsys_require_off(pd);
+		if (ret) {
+			dev_err(scpsys->dev, "%pOF: domain must be quiescent/off: %d\n", node, ret);
+			goto err_put_subsys_clocks;
+		}
+	} else if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF)) {
 		bool domain_is_on;
 
 		if (scpsys->soc_data->type == SCPSYS_MTCMOS_TYPE_HW_VOTER)
@@ -912,16 +1791,26 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_ACTIVE_WAKEUP))
 		pd->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
 
-	if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF))
+	if (scpsys->soc_data == &mt6878_display_scpsys_data) {
+		ret = pm_genpd_init(&pd->genpd, NULL, !pd->boot_retained);
+		if (ret)
+			goto err_put_subsys_clocks;
+		scpsys_display_install_guards(pd);
+	} else if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF)) {
 		pm_genpd_init(&pd->genpd, NULL, true);
-	else
+	} else {
 		pm_genpd_init(&pd->genpd, NULL, false);
+	}
 
 	scpsys->domains[id] = &pd->genpd;
 
 	return scpsys->pd_data.domains[id];
 
 err_put_subsys_clocks:
+	if (pd->boot_retained) {
+		WRITE_ONCE(mt6878_boot_power_failed, true);
+		return ERR_PTR(ret);
+	}
 	clk_bulk_put(pd->num_subsys_clks, pd->subsys_clks);
 err_put_clocks:
 	clk_bulk_put(pd->num_clks, pd->clks);
@@ -997,7 +1886,15 @@ static void scpsys_remove_one_domain(struct scpsys_domain *pd)
 			"failed to remove domain '%s' : %d - state may be inconsistent\n",
 			pd->genpd.name, ret);
 
-	if (scpsys->soc_data->type == SCPSYS_MTCMOS_TYPE_HW_VOTER) {
+	if (pd->boot_retained) {
+		WRITE_ONCE(mt6878_boot_power_failed, true);
+		/* Preserve acquired clock handles and critical boot references. */
+		return;
+	}
+	if (scpsys->soc_data->type == SCPSYS_MTCMOS_TYPE_MIXED) {
+		/* Probe cleanup: these domains were registered off, never powered. */
+		WARN_ON(pd->hwv_clks_held || pd->hwv_supply_held || pd->hwv_lp_held);
+	} else if (scpsys->soc_data->type == SCPSYS_MTCMOS_TYPE_HW_VOTER) {
 		if (scpsys_hwv_domain_is_enable_done(pd))
 			scpsys_hwv_power_off_internal(pd);
 	} else {
@@ -1013,10 +1910,13 @@ static void scpsys_domain_cleanup(struct scpsys *scpsys)
 {
 	struct generic_pm_domain *genpd;
 	struct scpsys_domain *pd;
-	int i;
+	unsigned int count = scpsys->pd_data.num_domains;
+	unsigned int i, id;
 
-	for (i = scpsys->pd_data.num_domains - 1; i >= 0; i--) {
-		genpd = scpsys->pd_data.domains[i];
+	/* Removing retained MM_INFRA (7) first unlinks DISP (8). */
+	for (i = 0; i < count; i++) {
+		id = scpsys->retain_boot ? i : count - 1 - i;
+		genpd = scpsys->pd_data.domains[id];
 		if (genpd) {
 			pd = to_scpsys_domain(genpd);
 			scpsys_remove_one_domain(pd);
@@ -1179,6 +2079,14 @@ static const struct of_device_id scpsys_of_match[] = {
 		.data = &mt6795_scpsys_data,
 	},
 	{
+		.compatible = "mediatek,mt6878-display-power-controller",
+		.data = &mt6878_display_scpsys_data,
+	},
+	{
+		.compatible = "mediatek,mt6878-power-controller",
+		.data = &mt6878_scpsys_data,
+	},
+	{
 		.compatible = "mediatek,mt6893-power-controller",
 		.data = &mt6893_scpsys_data,
 	},
@@ -1248,7 +2156,10 @@ static int scpsys_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	num_domains = soc->num_domains + soc->num_hwv_domains;
+	if (soc->type == SCPSYS_MTCMOS_TYPE_MIXED)
+		num_domains = max(soc->num_domains, soc->num_hwv_domains);
+	else
+		num_domains = soc->num_domains + soc->num_hwv_domains;
 
 	scpsys = devm_kzalloc(dev, struct_size(scpsys, domains, num_domains), GFP_KERNEL);
 	if (!scpsys)
@@ -1256,6 +2167,15 @@ static int scpsys_probe(struct platform_device *pdev)
 
 	scpsys->dev = dev;
 	scpsys->soc_data = soc;
+	scpsys->retain_boot = of_property_read_bool(np, "mediatek,retain-boot-display");
+	scpsys->boot_on_adoption = scpsys->retain_boot &&
+		of_property_read_bool(np, "mediatek,boot-on-adoption");
+	if (scpsys->retain_boot) {
+		if (soc != &mt6878_display_scpsys_data)
+			return -EINVAL;
+		if (READ_ONCE(mt6878_boot_power_failed))
+			return -EIO;
+	}
 
 	scpsys->pd_data.domains = scpsys->domains;
 	scpsys->pd_data.num_domains = num_domains;
@@ -1300,6 +2220,12 @@ static int scpsys_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	if (soc->type == SCPSYS_MTCMOS_TYPE_MIXED &&
+	    !scpsys_domain_hierarchy_complete(scpsys)) {
+		ret = -EINVAL;
+		goto err_cleanup_domains;
+	}
+
 	ret = of_genpd_add_provider_onecell(np, &scpsys->pd_data);
 	if (ret) {
 		dev_err(dev, "failed to add provider: %d\n", ret);
@@ -1309,6 +2235,8 @@ static int scpsys_probe(struct platform_device *pdev)
 	return 0;
 
 err_cleanup_domains:
+	if (scpsys->retain_boot && scpsys->boot_acquisition_started)
+		WRITE_ONCE(mt6878_boot_power_failed, true);
 	scpsys_domain_cleanup(scpsys);
 	return ret;
 }
