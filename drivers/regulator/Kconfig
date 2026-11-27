@@ -984,6 +984,13 @@ config REGULATOR_MT6363
 	  This driver supports the control of different power rails of device
 	  through regulator interface.
 
+config REGULATOR_MT636X_RF
+	tristate "MediaTek MT6363 and MT6369 RF regulators"
+	depends on SPMI && OF
+	select REGMAP_SPMI
+	help
+	  Enable the RF LDO regulators on the MT6363 and MT6369 SPMI PMICs.
+
 config REGULATOR_MT6370
 	tristate "MT6370 SubPMIC Regulator"
 	depends on MFD_MT6370
