@@ -157,6 +157,7 @@ struct mtk_smi_larb { /* larb: local arbiter */
 	int				larbid;
 	u32				*mmu;
 	unsigned char			*bank;
+	bool				resume_rollback_failed;
 };
 
 static int
@@ -592,12 +593,16 @@ static int mtk_smi_device_link_common(struct device *dev, struct device **com_de
 	smi_com_node = of_parse_phandle(dev->of_node, "mediatek,smi", 0);
 	if (!smi_com_node)
 		return -EINVAL;
+	if (!of_device_is_available(smi_com_node)) {
+		of_node_put(smi_com_node);
+		return -ENODEV;
+	}
 
 	smi_com_pdev = of_find_device_by_node(smi_com_node);
 	of_node_put(smi_com_node);
 	if (!smi_com_pdev) {
-		dev_err(dev, "Failed to get the smi_common device\n");
-		return -EINVAL;
+		dev_dbg(dev, "Waiting for the smi_common device\n");
+		return -EPROBE_DEFER;
 	}
 
 	/* smi common is the supplier, Make sure it is ready before */
@@ -695,23 +700,44 @@ static int __maybe_unused mtk_smi_larb_resume(struct device *dev)
 {
 	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
 	const struct mtk_smi_larb_gen *larb_gen = larb->larb_gen;
-	int ret;
+	bool sleep_ctl = MTK_SMI_CAPS(larb_gen->flags_general, MTK_SMI_FLAG_SLEEP_CTL);
+	int ret, rollback_ret;
+
+	if (larb->resume_rollback_failed)
+		return -EIO;
 
 	ret = clk_bulk_prepare_enable(larb->smi.clk_num, larb->smi.clks);
 	if (ret)
 		return ret;
 
-	if (MTK_SMI_CAPS(larb->larb_gen->flags_general, MTK_SMI_FLAG_SLEEP_CTL))
+	if (sleep_ctl)
 		mtk_smi_larb_sleep_ctrl_disable(larb);
 
 	/* Configure the basic setting for this larb */
-	return larb_gen->config_port(dev);
+	ret = larb_gen->config_port(dev);
+	if (!ret)
+		return 0;
+
+	/* Port setup may have partially completed. Confirm sleep protection. */
+	rollback_ret = sleep_ctl ? mtk_smi_larb_sleep_ctrl_enable(larb) : -EOPNOTSUPP;
+	if (rollback_ret) {
+		larb->resume_rollback_failed = true;
+		dev_err(dev, "Port setup failed (%d), sleep rollback failed (%d); keeping larb clocks enabled\n",
+			ret, rollback_ret);
+		return ret;
+	}
+
+	clk_bulk_disable_unprepare(larb->smi.clk_num, larb->smi.clks);
+	return ret;
 }
 
 static int __maybe_unused mtk_smi_larb_suspend(struct device *dev)
 {
 	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
 	int ret;
+
+	if (larb->resume_rollback_failed)
+		return -EIO;
 
 	if (MTK_SMI_CAPS(larb->larb_gen->flags_general, MTK_SMI_FLAG_SLEEP_CTL)) {
 		ret = mtk_smi_larb_sleep_ctrl_enable(larb);
