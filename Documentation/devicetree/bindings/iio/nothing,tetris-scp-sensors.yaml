@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/iio/nothing,tetris-scp-sensors.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: CMF Phone 1 SCP-hosted sensors
+
+maintainers:
+  - CMF mainline <cmf-mainline@users.noreply.github.com>
+
+description:
+  On the CMF Phone 1, the LK bootloader prepares authenticated MediaTek SCP
+  firmware. The application processor accesses the phone's accelerometer and
+  ambient light sensor through SCP mailbox 1 and reserved shared memory.
+
+properties:
+  compatible:
+    const: nothing,tetris-scp-sensors
+
+  reg:
+    items:
+      - description: SCP tightly coupled memory
+      - description: SCP core 0 configuration registers
+      - description: SCP mailbox 1 registers
+      - description: SCP clock mux and gate status register
+      - description: SCP application processor interrupt clear register
+
+  reg-names:
+    items:
+      - const: tcm
+      - const: core
+      - const: mailbox
+      - const: clock-status
+      - const: ap-irq-clear
+
+  mediatek,infracfg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Infrastructure control syscon with the SCP wake registers
+
+  memory-region:
+    maxItems: 1
+    description: Reserved SCP shared DRAM region
+
+  mount-matrix:
+    $ref: /schemas/types.yaml#/definitions/string-array
+    minItems: 9
+    maxItems: 9
+    description: Transformation from firmware-reported acceleration axes to handset axes
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - mediatek,infracfg
+  - memory-region
+
+additionalProperties: false
