@@ -4,16 +4,20 @@
  * Author: James Liao <jamesjj.liao@mediatek.com>
  */
 
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/pm_runtime.h>
 #include <linux/platform_device.h>
 #include <linux/reset-controller.h>
 #include <linux/soc/mediatek/mtk-mmsys.h>
 
 #include "mtk-mmsys.h"
+#include "mt6878-mmsys.h"
 #include "mt8167-mmsys.h"
 #include "mt8173-mmsys.h"
 #include "mt8183-mmsys.h"
@@ -39,6 +43,19 @@ static const struct mtk_mmsys_driver_data mt2712_mmsys_driver_data = {
 
 static const struct mtk_mmsys_driver_data mt6779_mmsys_driver_data = {
 	.clk_driver = "clk-mt6779-mm",
+};
+
+/* The fixed DSC path uses the checked API; generic route tables stay empty. */
+static const struct mtk_mmsys_driver_data mt6878_mmsys_driver_data = {
+	.clk_driver = "clk-mt6878-mm",
+	.has_dsi_lanes = true,
+	.has_dsc_path = true,
+};
+
+/* Native clocks are supplied independently, before DISP can register. */
+static const struct mtk_mmsys_driver_data mt6878_native_mmsys_driver_data = {
+	.has_dsi_lanes = true,
+	.has_dsc_path = true,
 };
 
 static const struct mtk_mmsys_driver_data mt6795_mmsys_driver_data = {
@@ -158,6 +175,182 @@ struct mtk_mmsys {
 	spinlock_t lock; /* protects mmsys_sw_rst_b reg */
 	struct reset_controller_dev rcdev;
 	struct cmdq_client_reg cmdq_base;
+	struct clk *bus_clk;
+	struct mutex dsi_lock; /* serializes lane/path ownership and their PM references */
+	bool dsi_lanes_held;
+	bool dsc_path_held;
+	u32 dsc_path_saved[ARRAY_SIZE(mt6878_dsc_path)];
+};
+
+/* MT6878 DSI0 only: DSI1 has separate selectors at 0x178/0x17c. */
+int mtk_mmsys_dsi_lane_get(struct device *dev, unsigned int port)
+{
+	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
+	int ret;
+
+	if (!mmsys || !mmsys->data->has_dsi_lanes || port)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&mmsys->dsi_lock);
+	if (mmsys->dsi_lanes_held) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		goto out;
+
+	/* Vendor no-swap ordering, before PHY CKMODE/LPRX/PLL preparation. */
+	writel(0, mmsys->regs + 0x174);
+	writel(0x00a43210, mmsys->regs + 0x170);
+	if (readl(mmsys->regs + 0x174) ||
+	    readl(mmsys->regs + 0x170) != 0x00a43210) {
+		pm_runtime_put_sync(dev);
+		ret = -EIO;
+		goto out;
+	}
+
+	mmsys->dsi_lanes_held = true;
+	ret = 0;
+out:
+	mutex_unlock(&mmsys->dsi_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mtk_mmsys_dsi_lane_get);
+
+void mtk_mmsys_dsi_lane_put(struct device *dev)
+{
+	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
+
+	if (!mmsys || !mmsys->data->has_dsi_lanes)
+		return;
+
+	mutex_lock(&mmsys->dsi_lock);
+	if (mmsys->dsi_lanes_held) {
+		/* Caller has isolated pads and stopped the PLL; retain lane mapping. */
+		mmsys->dsi_lanes_held = false;
+		pm_runtime_put_sync(dev);
+	}
+	mutex_unlock(&mmsys->dsi_lock);
+}
+EXPORT_SYMBOL_GPL(mtk_mmsys_dsi_lane_put);
+
+static void mtk_mmsys_dsc_path_restore(struct mtk_mmsys *mmsys, unsigned int count)
+{
+	const struct mt6878_mmsys_path_config *config;
+	u32 value;
+
+	while (count) {
+		config = &mt6878_dsc_path[--count];
+		value = readl(mmsys->regs + config->offset);
+		value = (value & ~config->mask) | mmsys->dsc_path_saved[count];
+		writel(value, mmsys->regs + config->offset);
+	}
+	/* Flush the last write before the bus/domain reference can be released. */
+	readl(mmsys->regs + mt6878_dsc_path[0].offset);
+}
+
+/* Caller must quiesce the complete display pipe before acquire and release. */
+int mtk_mmsys_dsc_path_get(struct device *dev)
+{
+	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
+	const struct mt6878_mmsys_path_config *config;
+	unsigned int i;
+	u32 value;
+	int ret;
+
+	if (!mmsys || !mmsys->data->has_dsc_path)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&mmsys->dsi_lock);
+	if (mmsys->dsc_path_held) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		goto out;
+
+	/* Snapshot every owned field before changing shadow or crossbar controls. */
+	for (i = 0; i < ARRAY_SIZE(mt6878_dsc_path); i++) {
+		config = &mt6878_dsc_path[i];
+		mmsys->dsc_path_saved[i] = readl(mmsys->regs + config->offset) &
+					 config->mask;
+	}
+
+	/*
+	 * Stage 85c: LK leaves the MUX (0xc00 bit 0) and CROSSBAR (0xc0c
+	 * 0x00ff0000) shadows bypassed, and the vendor driver sets both, plus
+	 * GCE_EVENT_SEL (0x308) = 3, on every CRTC start. A native DISP power
+	 * cycle clears them, so crossbar writes then land in shadow and fail the
+	 * readback below (silent -EIO; the CRTC never enabled).
+	 */
+	writel(readl(mmsys->regs + 0xc00) | BIT(0), mmsys->regs + 0xc00);
+	writel(readl(mmsys->regs + 0xc0c) | 0x00ff0000, mmsys->regs + 0xc0c);
+	if (!readl(mmsys->regs + 0x308))
+		writel(0x3, mmsys->regs + 0x308);
+
+	for (i = 0; i < ARRAY_SIZE(mt6878_dsc_path); i++) {
+		config = &mt6878_dsc_path[i];
+		value = readl(mmsys->regs + config->offset);
+		value = (value & ~config->mask) | config->value;
+		writel(value, mmsys->regs + config->offset);
+		if (config->readback_mask &&
+		    (readl(mmsys->regs + config->offset) & config->readback_mask) !=
+		    (config->value & config->readback_mask)) {
+			dev_warn(dev, "Stage 85c: DSC route %#x readback %#x, want %#x\n",
+				 config->offset, readl(mmsys->regs + config->offset),
+				 config->value & config->readback_mask);
+			mtk_mmsys_dsc_path_restore(mmsys, i + 1);
+			pm_runtime_put_sync(dev);
+			ret = -EIO;
+			goto out;
+		}
+	}
+
+	mmsys->dsc_path_held = true;
+	ret = 0;
+out:
+	mutex_unlock(&mmsys->dsi_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mtk_mmsys_dsc_path_get);
+
+void mtk_mmsys_dsc_path_put(struct device *dev)
+{
+	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
+
+	if (!mmsys || !mmsys->data->has_dsc_path)
+		return;
+
+	mutex_lock(&mmsys->dsi_lock);
+	if (mmsys->dsc_path_held) {
+		mtk_mmsys_dsc_path_restore(mmsys, ARRAY_SIZE(mt6878_dsc_path));
+		mmsys->dsc_path_held = false;
+		pm_runtime_put_sync(dev);
+	}
+	mutex_unlock(&mmsys->dsi_lock);
+}
+EXPORT_SYMBOL_GPL(mtk_mmsys_dsc_path_put);
+
+static int mtk_mmsys_runtime_resume(struct device *dev)
+{
+	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
+
+	return clk_prepare_enable(mmsys->bus_clk);
+}
+
+static int mtk_mmsys_runtime_suspend(struct device *dev)
+{
+	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
+
+	clk_disable_unprepare(mmsys->bus_clk);
+	return 0;
+}
+
+static const struct dev_pm_ops mtk_mmsys_pm_ops = {
+	RUNTIME_PM_OPS(mtk_mmsys_runtime_suspend, mtk_mmsys_runtime_resume, NULL)
 };
 
 static void mtk_mmsys_update_bits(struct mtk_mmsys *mmsys, u32 offset, u32 mask, u32 val,
@@ -389,7 +582,7 @@ static const struct reset_control_ops mtk_mmsys_reset_ops = {
 static int mtk_mmsys_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct platform_device *clks;
+	struct platform_device *clks = NULL;
 	struct platform_device *drm;
 	struct mtk_mmsys *mmsys;
 	int ret;
@@ -427,12 +620,27 @@ static int mtk_mmsys_probe(struct platform_device *pdev)
 		dev_dbg(dev, "No mediatek,gce-client-reg!\n");
 
 	platform_set_drvdata(pdev, mmsys);
+	mutex_init(&mmsys->dsi_lock);
+	if (mmsys->data->has_dsi_lanes) {
+		/* Never access the config bank without its domain and bus clock. */
+		if (!dev->pm_domain)
+			return dev_err_probe(dev, -EINVAL, "Missing MMSYS power domain\n");
+		mmsys->bus_clk = devm_clk_get(dev, "bus");
+		if (IS_ERR(mmsys->bus_clk))
+			return dev_err_probe(dev, PTR_ERR(mmsys->bus_clk),
+					     "Missing MMSYS bus clock\n");
+		ret = devm_pm_runtime_enable(dev);
+		if (ret)
+			return ret;
+	}
 
-	clks = platform_device_register_data(&pdev->dev, mmsys->data->clk_driver,
-					     PLATFORM_DEVID_AUTO, NULL, 0);
-	if (IS_ERR(clks))
-		return PTR_ERR(clks);
-	mmsys->clks_pdev = clks;
+	if (mmsys->data->clk_driver) {
+		clks = platform_device_register_data(dev, mmsys->data->clk_driver,
+						     PLATFORM_DEVID_AUTO, NULL, 0);
+		if (IS_ERR(clks))
+			return PTR_ERR(clks);
+		mmsys->clks_pdev = clks;
+	}
 
 	if (mmsys->data->is_vppsys)
 		goto out_probe_done;
@@ -462,6 +670,8 @@ static const struct of_device_id of_match_mtk_mmsys[] = {
 	{ .compatible = "mediatek,mt2712-mmsys", .data = &mt2712_mmsys_driver_data },
 	{ .compatible = "mediatek,mt6779-mmsys", .data = &mt6779_mmsys_driver_data },
 	{ .compatible = "mediatek,mt6795-mmsys", .data = &mt6795_mmsys_driver_data },
+	{ .compatible = "mediatek,mt6878-mmsys0", .data = &mt6878_mmsys_driver_data },
+	{ .compatible = "mediatek,mt6878-mmsys0-native", .data = &mt6878_native_mmsys_driver_data },
 	{ .compatible = "mediatek,mt6797-mmsys", .data = &mt6797_mmsys_driver_data },
 	{ .compatible = "mediatek,mt8167-mmsys", .data = &mt8167_mmsys_driver_data },
 	{ .compatible = "mediatek,mt8173-mmsys", .data = &mt8173_mmsys_driver_data },
@@ -486,6 +696,7 @@ MODULE_DEVICE_TABLE(of, of_match_mtk_mmsys);
 static struct platform_driver mtk_mmsys_drv = {
 	.driver = {
 		.name = "mtk-mmsys",
+		.pm = pm_ptr(&mtk_mmsys_pm_ops),
 		.of_match_table = of_match_mtk_mmsys,
 	},
 	.probe = mtk_mmsys_probe,

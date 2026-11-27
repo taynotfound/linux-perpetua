@@ -111,6 +111,8 @@ struct mtk_mmsys_routes {
  * @num_routes: Array size of the routes.
  * @sw0_rst_offset: Register offset for the reset control.
  * @num_resets: Number of reset bits that are defined
+ * @has_dsc_path: Supports the checked, fixed single-pipe DSC path API.
+ * @has_dsi_lanes: Supports powered DSI0 lane selection.
  * @is_vppsys: Whether the mmsys is VPPSYS (Video Processing Pipe)
  *             or VDOSYS (Video). Only VDOSYS needs to be added to drm driver.
  * @vsync_len: VSYNC length of the MIXER.
@@ -137,6 +139,8 @@ struct mtk_mmsys_driver_data {
 	const u16 sw0_rst_offset;
 	const u8 *rst_tb;
 	const u32 num_resets;
+	const bool has_dsc_path;
+	const bool has_dsi_lanes;
 	const bool is_vppsys;
 	const u8 vsync_len;
 };

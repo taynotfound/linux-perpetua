@@ -6,12 +6,49 @@
 #ifndef __MTK_MMSYS_H
 #define __MTK_MMSYS_H
 
+#include <linux/errno.h>
+#include <linux/kconfig.h>
 #include <linux/mailbox_controller.h>
 #include <linux/mailbox/mtk-cmdq-mailbox.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
 
 enum mtk_ddp_comp_id;
 struct device;
+
+/*
+ * Fixed MT6878 OVL0_2L/PQ-bypass/DSC0/DSI0 path. The caller must quiesce
+ * the complete display pipe before get/put, hold the returned PM reference
+ * throughout its use, and serialize this API against other route writers.
+ * CRTC use is opt-in; enable only after validating the complete native graph.
+ */
+#if IS_REACHABLE(CONFIG_MTK_MMSYS)
+int mtk_mmsys_dsc_path_get(struct device *dev);
+void mtk_mmsys_dsc_path_put(struct device *dev);
+#else
+static inline int mtk_mmsys_dsc_path_get(struct device *dev)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void mtk_mmsys_dsc_path_put(struct device *dev)
+{
+}
+#endif
+
+/* Hold the MMSYS domain/bus until the caller has isolated and stopped its PHY. */
+#if IS_REACHABLE(CONFIG_MTK_MMSYS)
+int mtk_mmsys_dsi_lane_get(struct device *dev, unsigned int port);
+void mtk_mmsys_dsi_lane_put(struct device *dev);
+#else
+static inline int mtk_mmsys_dsi_lane_get(struct device *dev, unsigned int port)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void mtk_mmsys_dsi_lane_put(struct device *dev)
+{
+}
+#endif
 
 enum mtk_dpi_out_format_con {
 	MTK_DPI_RGB888_SDR_CON,

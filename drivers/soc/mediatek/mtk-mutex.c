@@ -6,7 +6,9 @@
 #include <linux/clk.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/pm_runtime.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/soc/mediatek/mtk-mmsys.h>
@@ -333,6 +335,7 @@
 struct mtk_mutex {
 	u8 id;
 	bool claimed;
+	bool prepared;
 };
 
 enum mtk_mutex_sof_id {
@@ -356,6 +359,7 @@ struct mtk_mutex_data {
 	const u16 mutex_mod1_reg;
 	const u16 mutex_sof_reg;
 	const bool no_clk;
+	const bool needs_pm;
 };
 
 struct mtk_mutex_ctx {
@@ -366,6 +370,8 @@ struct mtk_mutex_ctx {
 	const struct mtk_mutex_data	*data;
 	phys_addr_t			addr;
 	struct cmdq_client_reg		cmdq_reg;
+	/* Protect MT6878 preparation, CPU register access and power release. */
+	struct mutex			power_lock;
 };
 
 static const u8 mt2701_mutex_mod[DDP_COMPONENT_ID_MAX] = {
@@ -730,6 +736,25 @@ static const u16 mt8195_mutex_sof[DDP_MUTEX_SOF_MAX] = {
 		MT8195_MUTEX_SOF_DP_INTF1 | MT8195_MUTEX_EOF_DP_INTF1,
 };
 
+/* Fixed MT6878 single-pipe OVL0_2L -> DSC0 -> DSI0 membership. */
+static const u8 mt6878_mutex_mod[DDP_COMPONENT_ID_MAX] = {
+	[DDP_COMPONENT_OVL_2L0] = 0,
+	[DDP_COMPONENT_DSC0] = 23,
+	[DDP_COMPONENT_DSI0] = 25,
+};
+
+static const u16 mt6878_mutex_sof[DDP_MUTEX_SOF_MAX] = {
+	[MUTEX_SOF_DSI0] = 1 | (1 << 6),
+};
+
+static const struct mtk_mutex_data mt6878_mutex_driver_data = {
+	.mutex_mod = mt6878_mutex_mod,
+	.mutex_sof = mt6878_mutex_sof,
+	.mutex_mod_reg = MT8183_MUTEX0_MOD0,
+	.mutex_sof_reg = MT8183_MUTEX0_SOF0,
+	.needs_pm = true,
+};
+
 static const struct mtk_mutex_data mt2701_mutex_driver_data = {
 	.mutex_mod = mt2701_mutex_mod,
 	.mutex_sof = mt2712_mutex_sof,
@@ -867,15 +892,121 @@ void mtk_mutex_put(struct mtk_mutex *mutex)
 
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
 
+	if (mtx->data->needs_pm) {
+		mutex_lock(&mtx->power_lock);
+		if (!WARN_ON(mutex->prepared))
+			mutex->claimed = false;
+		mutex_unlock(&mtx->power_lock);
+		return;
+	}
+
 	mutex->claimed = false;
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_put);
+
+/* MT6878 CPU operations run in process context and serialize against power-off. */
+static bool mt6878_mutex_lock_prepared(struct mtk_mutex_ctx *mtx, struct mtk_mutex *mutex)
+{
+	mutex_lock(&mtx->power_lock);
+	if (!mutex->prepared) {
+		mutex_unlock(&mtx->power_lock);
+		return false;
+	}
+	return true;
+}
+
+static void mt6878_mutex_update_comp(struct mtk_mutex_ctx *mtx, struct mtk_mutex *mutex,
+				     enum mtk_ddp_comp_id id, bool add)
+{
+	u32 offset, mask, value;
+
+	/* Unlisted zero entries must never alias OVL0's real module bit zero. */
+	if (id != DDP_COMPONENT_OVL_2L0 && id != DDP_COMPONENT_DSC0 &&
+	    id != DDP_COMPONENT_DSI0)
+		return;
+	if (!mt6878_mutex_lock_prepared(mtx, mutex))
+		return;
+
+	offset = DISP_REG_MUTEX_MOD(mtx, mtx->data->mutex_mod[id], mutex->id);
+	mask = BIT(mtx->data->mutex_mod[id]);
+	value = readl_relaxed(mtx->regs + offset);
+	writel_relaxed(add ? value | mask : value & ~mask, mtx->regs + offset);
+	if (id == DDP_COMPONENT_DSI0)
+		writel_relaxed(add ? mtx->data->mutex_sof[MUTEX_SOF_DSI0] : 0,
+			       mtx->regs +
+			       DISP_REG_MUTEX_SOF(mtx->data->mutex_sof_reg, mutex->id));
+	mutex_unlock(&mtx->power_lock);
+}
+
+enum mt6878_mutex_op {
+	MT6878_MUTEX_ENABLE,
+	MT6878_MUTEX_DISABLE,
+	MT6878_MUTEX_ACQUIRE,
+	MT6878_MUTEX_RELEASE,
+};
+
+static void mt6878_mutex_control(struct mtk_mutex_ctx *mtx, struct mtk_mutex *mutex,
+				 enum mt6878_mutex_op op)
+{
+	u32 tmp;
+
+	if (!mt6878_mutex_lock_prepared(mtx, mutex))
+		return;
+	switch (op) {
+	case MT6878_MUTEX_ENABLE:
+		writel(1, mtx->regs + DISP_REG_MUTEX_EN(mutex->id));
+		break;
+	case MT6878_MUTEX_DISABLE:
+		writel(0, mtx->regs + DISP_REG_MUTEX_EN(mutex->id));
+		break;
+	case MT6878_MUTEX_ACQUIRE:
+		writel(1, mtx->regs + DISP_REG_MUTEX_EN(mutex->id));
+		writel(1, mtx->regs + DISP_REG_MUTEX(mutex->id));
+		if (readl_poll_timeout_atomic(mtx->regs + DISP_REG_MUTEX(mutex->id),
+					      tmp, tmp & INT_MUTEX, 1, 10000))
+			dev_err(mtx->dev, "could not acquire mutex %d\n", mutex->id);
+		break;
+	case MT6878_MUTEX_RELEASE:
+		writel(0, mtx->regs + DISP_REG_MUTEX(mutex->id));
+		break;
+	}
+	mutex_unlock(&mtx->power_lock);
+}
 
 int mtk_mutex_prepare(struct mtk_mutex *mutex)
 {
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
-	return clk_prepare_enable(mtx->clk);
+	int ret;
+
+	if (!mtx->data->needs_pm)
+		return clk_prepare_enable(mtx->clk);
+	mutex_lock(&mtx->power_lock);
+	if (mutex->prepared) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = pm_runtime_resume_and_get(mtx->dev);
+	if (ret < 0)
+		goto out;
+	ret = clk_prepare_enable(mtx->clk);
+	if (ret) {
+		pm_runtime_put_sync(mtx->dev);
+		goto out;
+	}
+	/*
+	 * LK hands over this mutex with its full PQ path in MOD0 (0x1280ffc7).
+	 * The native path owns only OVL0_2L, DSC0 and DSI0 and adds them with
+	 * read-modify-write, so drop inherited membership and SOF first. MOD1
+	 * is unused on MT6878. The caller has quiesced the pipe.
+	 */
+	writel_relaxed(0, mtx->regs + DISP_REG_MUTEX_SOF(mtx->data->mutex_sof_reg,
+							 mutex->id));
+	writel(0, mtx->regs + mtx->data->mutex_mod_reg + 0x20 * mutex->id);
+	mutex->prepared = true;
+out:
+	mutex_unlock(&mtx->power_lock);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_prepare);
 
@@ -883,7 +1014,18 @@ void mtk_mutex_unprepare(struct mtk_mutex *mutex)
 {
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
-	clk_disable_unprepare(mtx->clk);
+
+	if (!mtx->data->needs_pm) {
+		clk_disable_unprepare(mtx->clk);
+		return;
+	}
+	mutex_lock(&mtx->power_lock);
+	if (mutex->prepared) {
+		mutex->prepared = false;
+		clk_disable_unprepare(mtx->clk);
+		pm_runtime_put_sync(mtx->dev);
+	}
+	mutex_unlock(&mtx->power_lock);
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_unprepare);
 
@@ -895,6 +1037,11 @@ void mtk_mutex_add_comp(struct mtk_mutex *mutex,
 	unsigned int reg;
 	unsigned int sof_id, mod_id;
 	unsigned int offset;
+
+	if (mtx->data->needs_pm) {
+		mt6878_mutex_update_comp(mtx, mutex, id, true);
+		return;
+	}
 
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
 
@@ -947,6 +1094,11 @@ void mtk_mutex_remove_comp(struct mtk_mutex *mutex,
 	unsigned int mod_id;
 	unsigned int offset;
 
+	if (mtx->data->needs_pm) {
+		mt6878_mutex_update_comp(mtx, mutex, id, false);
+		return;
+	}
+
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
 
 	switch (id) {
@@ -979,6 +1131,11 @@ void mtk_mutex_enable(struct mtk_mutex *mutex)
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
 
+	if (mtx->data->needs_pm) {
+		mt6878_mutex_control(mtx, mutex, MT6878_MUTEX_ENABLE);
+		return;
+	}
+
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
 
 	writel(1, mtx->regs + DISP_REG_MUTEX_EN(mutex->id));
@@ -991,6 +1148,9 @@ int mtk_mutex_enable_by_cmdq(struct mtk_mutex *mutex, void *pkt)
 						 mutex[mutex->id]);
 	struct cmdq_pkt *cmdq_pkt = (struct cmdq_pkt *)pkt;
 	dma_addr_t en_addr = mtx->addr + DISP_REG_MUTEX_EN(mutex->id);
+
+	if (mtx->data->needs_pm)
+		return -EOPNOTSUPP;
 
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
 
@@ -1010,6 +1170,11 @@ void mtk_mutex_disable(struct mtk_mutex *mutex)
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
 
+	if (mtx->data->needs_pm) {
+		mt6878_mutex_control(mtx, mutex, MT6878_MUTEX_DISABLE);
+		return;
+	}
+
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
 
 	writel(0, mtx->regs + DISP_REG_MUTEX_EN(mutex->id));
@@ -1021,6 +1186,11 @@ void mtk_mutex_acquire(struct mtk_mutex *mutex)
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
 	u32 tmp;
+
+	if (mtx->data->needs_pm) {
+		mt6878_mutex_control(mtx, mutex, MT6878_MUTEX_ACQUIRE);
+		return;
+	}
 
 	writel(1, mtx->regs + DISP_REG_MUTEX_EN(mutex->id));
 	writel(1, mtx->regs + DISP_REG_MUTEX(mutex->id));
@@ -1035,6 +1205,11 @@ void mtk_mutex_release(struct mtk_mutex *mutex)
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
 
+	if (mtx->data->needs_pm) {
+		mt6878_mutex_control(mtx, mutex, MT6878_MUTEX_RELEASE);
+		return;
+	}
+
 	writel(0, mtx->regs + DISP_REG_MUTEX(mutex->id));
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_release);
@@ -1046,6 +1221,9 @@ int mtk_mutex_write_mod(struct mtk_mutex *mutex,
 						 mutex[mutex->id]);
 	unsigned int reg;
 	u32 offset, mod_id;
+
+	if (mtx->data->needs_pm)
+		return -EOPNOTSUPP;
 
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
 
@@ -1076,6 +1254,9 @@ int mtk_mutex_write_sof(struct mtk_mutex *mutex,
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
 
+	if (mtx->data->needs_pm)
+		return -EOPNOTSUPP;
+
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
 
 	if (idx < MUTEX_SOF_IDX_SINGLE_MODE ||
@@ -1105,6 +1286,8 @@ static int mtk_mutex_probe(struct platform_device *pdev)
 	for (i = 0; i < MTK_MUTEX_MAX_HANDLES; i++)
 		mtx->mutex[i].id = i;
 
+	mtx->dev = dev;
+	mutex_init(&mtx->power_lock);
 	mtx->data = of_device_get_match_data(dev);
 
 	if (!mtx->data->no_clk) {
@@ -1126,11 +1309,19 @@ static int mtk_mutex_probe(struct platform_device *pdev)
 		dev_dbg(dev, "No mediatek,gce-client-reg!\n");
 
 	platform_set_drvdata(pdev, mtx);
+	if (mtx->data->needs_pm) {
+		if (!dev->pm_domain)
+			return dev_err_probe(dev, -EINVAL, "Missing mutex power domain\n");
+		ret = devm_pm_runtime_enable(dev);
+		if (ret)
+			return ret;
+	}
 
 	return 0;
 }
 
 static const struct of_device_id mutex_driver_dt_match[] = {
+	{ .compatible = "mediatek,mt6878-disp-mutex", .data = &mt6878_mutex_driver_data },
 	{ .compatible = "mediatek,mt2701-disp-mutex", .data = &mt2701_mutex_driver_data },
 	{ .compatible = "mediatek,mt2712-disp-mutex", .data = &mt2712_mutex_driver_data },
 	{ .compatible = "mediatek,mt6795-disp-mutex", .data = &mt6795_mutex_driver_data },

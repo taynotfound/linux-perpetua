@@ -89,4 +89,12 @@ config MTK_SOCINFO
 	  information about the SoC to the userspace including the
 	  manufacturer name, marketing name and soc name.
 
+config CMF_MD_RESOURCES
+	tristate "CMF Phone MT6878 switchable modem resources"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on OF
+	help
+	  Clock, regulator and power sequence provider used by mtk_ccci to
+	  power the MT6878 modem on and off.
+
 endmenu
