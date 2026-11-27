@@ -81,6 +81,15 @@ config IIO_BACKEND
 	  multiple backend devices. The framework then makes it easy to get
 	  and control such backend devices.
 
+config CMF_SCP_SENSORS
+	tristate "CMF Phone 1 SCP-hosted sensors"
+	depends on ARCH_MEDIATEK && ARM64 && OF
+	select MFD_SYSCON
+	help
+	  Expose the accelerometer and ambient-light sensor on the CMF Phone 1.
+	  This uses the MediaTek MT6878 SCP firmware prepared by the handset's
+	  LK bootloader.
+
 source "drivers/iio/accel/Kconfig"
 source "drivers/iio/adc/Kconfig"
 source "drivers/iio/addac/Kconfig"
