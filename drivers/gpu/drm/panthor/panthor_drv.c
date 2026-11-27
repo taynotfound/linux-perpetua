@@ -39,6 +39,10 @@
 #include "panthor_mmu.h"
 #include "panthor_sched.h"
 
+#include <linux/device.h>
+#include <linux/platform_device.h>
+#include <linux/workqueue.h>
+
 /**
  * DOC: user <-> kernel object copy helpers.
  */
@@ -1903,6 +1907,44 @@ static struct platform_driver panthor_driver = {
  */
 struct workqueue_struct *panthor_cleanup_wq;
 
+#if !defined(MODULE) && IS_ENABLED(CONFIG_DRM_MEDIATEK)
+/*
+ * CMF Phone 1: keep the display on DRM card0. Built in, Panthor would
+ * register at ~0.2 s, long before mediatek-drm binds (~10 s), and the
+ * userspace stack addresses the display as card0. Register the Panthor
+ * platform driver once mediatek-drm is bound, or after 30 s regardless.
+ */
+static struct delayed_work panthor_cmf_reg_work;
+static unsigned int panthor_cmf_waits;
+
+static bool panthor_cmf_display_bound(void)
+{
+	struct device *dev;
+	bool bound;
+
+	dev = bus_find_device_by_name(&platform_bus_type, NULL,
+				      "mediatek-drm.0.auto");
+	if (!dev)
+		return false;
+	bound = device_is_bound(dev);
+	put_device(dev);
+	return bound;
+}
+
+static void panthor_cmf_register(struct work_struct *work)
+{
+	int ret;
+
+	if (!panthor_cmf_display_bound() && ++panthor_cmf_waits < 300) {
+		schedule_delayed_work(&panthor_cmf_reg_work, msecs_to_jiffies(100));
+		return;
+	}
+	ret = platform_driver_register(&panthor_driver);
+	pr_info("panthor: registered after waiting %u ms for the display: %d\n",
+		panthor_cmf_waits * 100, ret);
+}
+#endif
+
 static int __init panthor_init(void)
 {
 	int ret;
@@ -1918,7 +1960,13 @@ static int __init panthor_init(void)
 		goto err_mmu_pt_cache_fini;
 	}
 
+#if !defined(MODULE) && IS_ENABLED(CONFIG_DRM_MEDIATEK)
+	INIT_DELAYED_WORK(&panthor_cmf_reg_work, panthor_cmf_register);
+	schedule_delayed_work(&panthor_cmf_reg_work, 0);
+	ret = 0;
+#else
 	ret = platform_driver_register(&panthor_driver);
+#endif
 	if (ret)
 		goto err_destroy_cleanup_wq;
 

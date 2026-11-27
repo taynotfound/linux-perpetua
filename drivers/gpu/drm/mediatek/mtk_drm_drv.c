@@ -9,6 +9,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/dma-mapping.h>
@@ -23,7 +24,9 @@
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_ioctl.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_of.h>
+#include <drm/drm_prime.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 
@@ -37,8 +40,31 @@
 #define DRIVER_MAJOR 1
 #define DRIVER_MINOR 0
 
+static void mtk_drm_atomic_commit_tail(struct drm_atomic_commit *state)
+{
+	struct drm_device *dev = state->dev;
+	struct mtk_drm_private *priv = dev->dev_private;
+
+	if (!priv->data->fixed_dsc_path) {
+		drm_atomic_helper_commit_tail_rpm(state);
+		return;
+	}
+
+	/* Native DSI must own its lanes before the CRTC's checked start. */
+	drm_atomic_helper_commit_modeset_disables(dev, state);
+	drm_atomic_helper_commit_encoder_bridge_pre_enable(dev, state);
+	drm_atomic_helper_commit_crtc_enable(dev, state);
+	drm_atomic_helper_commit_encoder_bridge_enable(dev, state);
+	drm_atomic_helper_commit_writebacks(dev, state);
+	drm_atomic_helper_commit_planes(dev, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
+	drm_atomic_helper_fake_vblank(state);
+	drm_atomic_helper_commit_hw_done(state);
+	drm_atomic_helper_wait_for_vblanks(dev, state);
+	drm_atomic_helper_cleanup_planes(dev, state);
+}
+
 static const struct drm_mode_config_helper_funcs mtk_drm_mode_config_helpers = {
-	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
+	.atomic_commit_tail = mtk_drm_atomic_commit_tail,
 };
 
 static struct drm_framebuffer *
@@ -193,6 +219,17 @@ static const struct mtk_drm_route mt8188_mtk_ddp_main_routes[] = {
 	{0, DDP_COMPONENT_DSI0},
 };
 
+static const unsigned int mt6878_mtk_ddp_main[] = {
+	DDP_COMPONENT_OVL_2L0,
+	DDP_COMPONENT_DSI0,
+};
+
+static const unsigned int mt6878_native_ddp_main[] = {
+	DDP_COMPONENT_OVL_2L0,
+	DDP_COMPONENT_DSC0,
+	DDP_COMPONENT_DSI0,
+};
+
 static const unsigned int mt8192_mtk_ddp_main[] = {
 	DDP_COMPONENT_OVL0,
 	DDP_COMPONENT_OVL_2L0,
@@ -300,6 +337,19 @@ static const struct mtk_mmsys_driver_data mt8188_vdosys0_driver_data = {
 	.min_height = 1,
 };
 
+static const struct mtk_mmsys_driver_data mt6878_mmsys_driver_data = {
+	.main_path = mt6878_mtk_ddp_main,
+	.main_len = ARRAY_SIZE(mt6878_mtk_ddp_main),
+	.mmsys_dev_num = 1,
+};
+
+static const struct mtk_mmsys_driver_data mt6878_native_drm_data = {
+	.main_path = mt6878_native_ddp_main,
+	.main_len = ARRAY_SIZE(mt6878_native_ddp_main),
+	.mmsys_dev_num = 1,
+	.fixed_dsc_path = true,
+};
+
 static const struct mtk_mmsys_driver_data mt8192_mmsys_driver_data = {
 	.main_path = mt8192_mtk_ddp_main,
 	.main_len = ARRAY_SIZE(mt8192_mtk_ddp_main),
@@ -350,6 +400,10 @@ static const struct of_device_id mtk_drm_of_ids[] = {
 	  .data = &mt8188_vdosys0_driver_data},
 	{ .compatible = "mediatek,mt8188-vdosys1",
 	  .data = &mt8195_vdosys1_driver_data},
+	{ .compatible = "mediatek,mt6878-mmsys0",
+	  .data = &mt6878_mmsys_driver_data},
+	{ .compatible = "mediatek,mt6878-mmsys0-native",
+	  .data = &mt6878_native_drm_data },
 	{ .compatible = "mediatek,mt8192-mmsys",
 	  .data = &mt8192_mmsys_driver_data},
 	{ .compatible = "mediatek,mt8195-mmsys",
@@ -457,6 +511,63 @@ static bool mtk_drm_find_mmsys_comp(struct mtk_drm_private *private, int comp_id
 				return true;
 
 	return false;
+}
+
+#ifdef CONFIG_DMA_DECLARE_COHERENT
+static void mtk_drm_release_scanout_pool(struct drm_device *drm, void *data)
+{
+	of_reserved_mem_device_release(data);
+}
+#endif
+
+static bool mtk_drm_has_scanout_region(struct device *dev)
+{
+	return dev && of_device_is_compatible(dev->of_node, "mediatek,mt6878-disp-ovl-2l") &&
+	       of_property_present(dev->of_node, "memory-region");
+}
+
+static int mtk_drm_init_scanout_pool(struct drm_device *drm, struct device *dma_dev)
+{
+#ifdef CONFIG_DMA_DECLARE_COHERENT
+	struct device_node *np;
+	struct reserved_mem *pool = NULL;
+	int ret;
+
+	if (!mtk_drm_has_scanout_region(dma_dev) || device_iommu_mapped(dma_dev) ||
+	    dma_dev->dma_range_map ||
+	    of_property_present(dma_dev->of_node, "iommus"))
+		return -EINVAL;
+	if (dma_dev->dma_mem)
+		return -EBUSY;
+	if (of_property_count_elems_of_size(dma_dev->of_node, "memory-region",
+					    sizeof(u32)) != 1)
+		return -EINVAL;
+
+	np = of_parse_phandle(dma_dev->of_node, "memory-region", 0);
+	if (of_device_is_compatible(np, "shared-dma-pool") && of_device_is_available(np) &&
+	    of_property_present(np, "no-map") && !of_property_present(np, "reusable"))
+		pool = of_reserved_mem_lookup(np);
+	of_node_put(np);
+	if (!pool || !pool->size || !PAGE_ALIGNED(pool->base) ||
+	    !PAGE_ALIGNED(pool->size) || pool->base > U32_MAX ||
+	    pool->size - 1 > U32_MAX - pool->base ||
+	    pool->base + pool->size - 1 > dma_dev->coherent_dma_mask ||
+	    (dma_dev->bus_dma_limit && pool->base + pool->size - 1 > dma_dev->bus_dma_limit))
+		return -EINVAL;
+
+	ret = of_reserved_mem_device_init(dma_dev);
+	if (ret)
+		return ret;
+
+	return drmm_add_action_or_reset(drm, mtk_drm_release_scanout_pool, dma_dev);
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+static bool mtk_drm_needs_scanout_pool(struct mtk_drm_private *priv)
+{
+	return of_device_is_compatible(priv->mmsys_dev->of_node, "mediatek,mt6878-mmsys0-native");
 }
 
 static int mtk_drm_kms_init(struct drm_device *drm)
@@ -567,6 +678,13 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 	}
 
 	drm_dev_set_dma_dev(drm, dma_dev);
+	if (mtk_drm_needs_scanout_pool(private)) {
+		ret = mtk_drm_init_scanout_pool(drm, dma_dev);
+		if (ret) {
+			dev_err(drm->dev, "Cannot attach MT6878 scanout pool: %d\n", ret);
+			goto err_component_unbind;
+		}
+	}
 
 	/*
 	 * Configure the DMA segment size to make sure we get contiguous IOVA
@@ -598,12 +716,28 @@ static void mtk_drm_kms_deinit(struct drm_device *drm)
 	component_unbind_all(drm->dev, drm);
 }
 
+static struct drm_gem_object *
+mtk_drm_gem_prime_import(struct drm_device *drm, struct dma_buf *dma_buf)
+{
+	/*
+	 * Scanout buffers live in the private coherent pool, so foreign dma-bufs
+	 * cannot be scanned out. Our own exports are fine: compositors such as
+	 * wlroots export each dumb buffer and import it back (Stage 81).
+	 */
+	if (mtk_drm_has_scanout_region(drm->dma_dev) &&
+	    !drm_gem_is_prime_exported_dma_buf(drm, dma_buf))
+		return ERR_PTR(-EOPNOTSUPP);
+
+	return drm_gem_prime_import(drm, dma_buf);
+}
+
 DEFINE_DRM_GEM_FOPS(mtk_drm_fops);
 
 static const struct drm_driver mtk_drm_driver = {
 	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
 
 	DRM_GEM_DMA_DRIVER_OPS,
+	.gem_prime_import = mtk_drm_gem_prime_import,
 	DRM_FBDEV_DMA_DRIVER_OPS,
 
 	.fops = &mtk_drm_fops,
@@ -726,6 +860,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	  .data = (void *)MTK_DISP_DITHER },
 	{ .compatible = "mediatek,mt8183-disp-dither",
 	  .data = (void *)MTK_DISP_DITHER },
+	{ .compatible = "mediatek,mt6878-disp-dsc",
+	  .data = (void *)MTK_DISP_DSC },
 	{ .compatible = "mediatek,mt8195-disp-dsc",
 	  .data = (void *)MTK_DISP_DSC },
 	{ .compatible = "mediatek,mt8167-disp-gamma",
@@ -741,6 +877,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	{ .compatible = "mediatek,mt2701-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
 	{ .compatible = "mediatek,mt2712-disp-mutex",
+	  .data = (void *)MTK_DISP_MUTEX },
+	{ .compatible = "mediatek,mt6878-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
 	{ .compatible = "mediatek,mt8167-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
@@ -773,6 +911,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	{ .compatible = "mediatek,mt8195-disp-ovl",
 	  .data = (void *)MTK_DISP_OVL },
 	{ .compatible = "mediatek,mt8183-disp-ovl-2l",
+	  .data = (void *)MTK_DISP_OVL_2L },
+	{ .compatible = "mediatek,mt6878-disp-ovl-2l",
 	  .data = (void *)MTK_DISP_OVL_2L },
 	{ .compatible = "mediatek,mt8192-disp-ovl-2l",
 	  .data = (void *)MTK_DISP_OVL_2L },
@@ -821,6 +961,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	{ .compatible = "mediatek,mt8173-dsi",
 	  .data = (void *)MTK_DSI },
 	{ .compatible = "mediatek,mt8183-dsi",
+	  .data = (void *)MTK_DSI },
+	{ .compatible = "mediatek,mt6878-dsi",
 	  .data = (void *)MTK_DSI },
 	{ .compatible = "mediatek,mt8186-dsi",
 	  .data = (void *)MTK_DSI },

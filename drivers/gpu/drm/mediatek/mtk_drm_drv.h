@@ -43,6 +43,8 @@ struct mtk_mmsys_driver_data {
 	const struct mtk_drm_route *conn_routes;
 	unsigned int num_conn_routes;
 
+	/* Enable only with a complete, quiesced MT6878 native display graph. */
+	bool fixed_dsc_path;
 	bool shadow_register;
 	unsigned int mmsys_id;
 	unsigned int mmsys_dev_num;

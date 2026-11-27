@@ -8,12 +8,14 @@
 #include <linux/mailbox_controller.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
+#include <linux/soc/mediatek/mt6878-disp-iommu.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
 #include <linux/soc/mediatek/mtk-mmsys.h>
 #include <linux/soc/mediatek/mtk-mutex.h>
 
 #include <asm/barrier.h>
 
+#include <drm/display/drm_dsc.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_print.h>
@@ -22,6 +24,7 @@
 
 #include "mtk_crtc.h"
 #include "mtk_ddp_comp.h"
+#include "mtk_disp_dsc.h"
 #include "mtk_drm_drv.h"
 #include "mtk_plane.h"
 
@@ -41,6 +44,8 @@
 struct mtk_crtc {
 	struct drm_crtc			base;
 	bool				enabled;
+	bool				fixed_dsc_path;
+	bool				dsc_path_held;
 
 	bool				pending_needs_vblank;
 	struct drm_pending_vblank_event	*event;
@@ -77,6 +82,8 @@ struct mtk_crtc {
 struct mtk_crtc_state {
 	struct drm_crtc_state		base;
 
+	bool				dsc_enabled;
+	struct drm_dsc_config		dsc;
 	bool				pending_config;
 	unsigned int			pending_width;
 	unsigned int			pending_height;
@@ -91,6 +98,97 @@ static inline struct mtk_crtc *to_mtk_crtc(struct drm_crtc *c)
 static inline struct mtk_crtc_state *to_mtk_crtc_state(struct drm_crtc_state *s)
 {
 	return container_of(s, struct mtk_crtc_state, base);
+}
+
+static bool mtk_crtc_fixed_path_valid(const unsigned int *path, unsigned int length,
+				      unsigned int num_conn_routes)
+{
+	return path && length == 3 && !num_conn_routes &&
+		path[0] == DDP_COMPONENT_OVL_2L0 &&
+		path[1] == DDP_COMPONENT_DSC0 && path[2] == DDP_COMPONENT_DSI0;
+}
+
+static int mtk_crtc_dsc_path_check(struct mtk_crtc *mtk_crtc,
+				   struct mtk_crtc_state *state)
+{
+	unsigned int path[3];
+	unsigned int i;
+
+	if (!mtk_crtc->fixed_dsc_path)
+		return 0;
+	if (!state->dsc_enabled || mtk_crtc->ddp_comp_nr != ARRAY_SIZE(path))
+		return -EOPNOTSUPP;
+	for (i = 0; i < ARRAY_SIZE(path); i++) {
+		if (!mtk_crtc->ddp_comp[i])
+			return -EINVAL;
+		path[i] = mtk_crtc->ddp_comp[i]->id;
+	}
+	if (!mtk_crtc_fixed_path_valid(path, ARRAY_SIZE(path), mtk_crtc->num_conn_routes))
+		return -EOPNOTSUPP;
+	if (!mtk_crtc->ddp_comp[1]->funcs ||
+	    !mtk_crtc->ddp_comp[1]->funcs->config_dsc ||
+	    !mtk_crtc->ddp_comp[2]->funcs ||
+	    !mtk_crtc->ddp_comp[2]->funcs->start_checked)
+		return -EOPNOTSUPP;
+	return 0;
+}
+
+bool mtk_crtc_dsc_path_ready(struct drm_crtc *crtc)
+{
+	struct mtk_crtc *mtk_crtc;
+
+	if (!crtc)
+		return false;
+	mtk_crtc = to_mtk_crtc(crtc);
+	return mtk_crtc->enabled &&
+		(!mtk_crtc->fixed_dsc_path || mtk_crtc->dsc_path_held);
+}
+
+static int mtk_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
+{
+	struct drm_crtc_state *state = drm_atomic_get_new_crtc_state(commit, crtc);
+
+	return mtk_crtc_dsc_path_check(to_mtk_crtc(crtc), to_mtk_crtc_state(state));
+}
+
+/* Called from bridge atomic_check; never program hardware in this path. */
+int mtk_crtc_set_dsc_config(struct drm_crtc_state *state,
+			    const struct drm_dsc_config *dsc)
+{
+	struct mtk_crtc *mtk_crtc = to_mtk_crtc(state->crtc);
+	struct mtk_crtc_state *new = to_mtk_crtc_state(state);
+	struct mtk_crtc_state *old = to_mtk_crtc_state(state->crtc->state);
+	struct mtk_dsc_reg_config regs, old_regs;
+	unsigned int capable = 0;
+	int i, ret;
+
+	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+
+		if (comp->funcs && comp->funcs->config_dsc)
+			capable++;
+	}
+	/* This MT6878 encoder path supports compression, not RGB relay. */
+	if (!dsc && capable)
+		return -EOPNOTSUPP;
+	if (dsc) {
+		if (capable != 1 || mtk_crtc->num_conn_routes)
+			return -EOPNOTSUPP;
+		ret = mtk_dsc_build_regs(dsc, &regs);
+		if (ret)
+			return ret;
+		if (dsc->pic_width != state->adjusted_mode.hdisplay ||
+		    dsc->pic_height != state->adjusted_mode.vdisplay)
+			return -EINVAL;
+		if (!old->dsc_enabled || mtk_dsc_build_regs(&old->dsc, &old_regs) ||
+		    memcmp(&regs, &old_regs, sizeof(regs)))
+			state->mode_changed = true;
+		new->dsc = *dsc;
+	} else if (old->dsc_enabled) {
+		state->mode_changed = true;
+	}
+	new->dsc_enabled = !!dsc;
+	return 0;
 }
 
 static void mtk_crtc_finish_page_flip(struct mtk_crtc *mtk_crtc)
@@ -177,6 +275,8 @@ static struct drm_crtc_state *mtk_crtc_duplicate_state(struct drm_crtc *crtc)
 
 	WARN_ON(state->base.crtc != crtc);
 	state->base.crtc = crtc;
+	state->dsc_enabled = to_mtk_crtc_state(crtc->state)->dsc_enabled;
+	state->dsc = to_mtk_crtc_state(crtc->state)->dsc;
 	state->pending_config = false;
 
 	return &state->base;
@@ -338,9 +438,11 @@ ddp_cmdq_cb_out:
 }
 #endif
 
-static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
+static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc,
+			       struct drm_crtc_state *crtc_state)
 {
 	struct drm_crtc *crtc = &mtk_crtc->base;
+	struct mtk_crtc_state *state = to_mtk_crtc_state(crtc_state);
 	struct drm_connector *connector;
 	struct drm_encoder *encoder;
 	struct drm_connector_list_iter conn_iter;
@@ -349,12 +451,17 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 	int ret;
 	int i;
 
-	if (WARN_ON(!crtc->state))
+	if (WARN_ON(!crtc_state))
 		return -EINVAL;
+	ret = mtk_crtc_dsc_path_check(mtk_crtc, state);
+	if (ret)
+		return ret;
+	if (mtk_crtc->dsc_path_held)
+		return -EBUSY;
 
-	width = crtc->state->adjusted_mode.hdisplay;
-	height = crtc->state->adjusted_mode.vdisplay;
-	vrefresh = drm_mode_vrefresh(&crtc->state->adjusted_mode);
+	width = crtc_state->adjusted_mode.hdisplay;
+	height = crtc_state->adjusted_mode.vdisplay;
+	vrefresh = drm_mode_vrefresh(&crtc_state->adjusted_mode);
 
 	drm_for_each_encoder(encoder, crtc->dev) {
 		if (encoder->crtc != crtc)
@@ -370,6 +477,9 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 		}
 		drm_connector_list_iter_end(&conn_iter);
 	}
+
+	if (state->dsc_enabled)
+		bpc = state->dsc.bits_per_component;
 
 	ret = pm_runtime_resume_and_get(crtc->dev->dev);
 	if (ret < 0) {
@@ -389,8 +499,40 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 		goto err_mutex_unprepare;
 	}
 
+	if (mtk_crtc->fixed_dsc_path) {
+		/*
+		 * The first enable takes over LK's running OVL/DSC mid-frame. A
+		 * re-modeset stops them in hw_fini first; do the same here so the
+		 * route switch and OVL_RST in config never hit a running engine,
+		 * which left OVL underflowing without a frame done (Stage 79).
+		 * The DSI host is stopped and restarted by its bridge.
+		 */
+		for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++)
+			mtk_ddp_comp_stop(mtk_crtc->ddp_comp[i]);
+		ret = mtk_mmsys_dsc_path_get(mtk_crtc->mmsys_dev);
+		if (ret) {
+			drm_err(dev, "Stage 85c: fixed DSC path get failed: %d\n", ret);
+			goto err_clk_disable;
+		}
+		mtk_crtc->dsc_path_held = true;
+	}
+
+	/* Configure DSC before starting any component or enabling the mutex. */
+	if (state->dsc_enabled) {
+		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+			struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+
+			if (!comp->funcs || !comp->funcs->config_dsc)
+				continue;
+			ret = comp->funcs->config_dsc(comp->dev, &state->dsc, NULL);
+			if (ret)
+				goto err_dsc_path_put;
+		}
+	}
+
 	for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++) {
-		if (!mtk_ddp_comp_connect(mtk_crtc->ddp_comp[i], mtk_crtc->mmsys_dev,
+		if (!mtk_crtc->fixed_dsc_path &&
+		    !mtk_ddp_comp_connect(mtk_crtc->ddp_comp[i], mtk_crtc->mmsys_dev,
 					  mtk_crtc->ddp_comp[i + 1]->id))
 			mtk_mmsys_ddp_connect(mtk_crtc->mmsys_dev,
 					      mtk_crtc->ddp_comp[i]->id,
@@ -406,11 +548,17 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
 		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
 
-		if (i == 1)
+		if (i == 1 && !mtk_crtc->fixed_dsc_path)
 			mtk_ddp_comp_bgclr_in_on(comp);
 
 		mtk_ddp_comp_config(comp, width, height, vrefresh, bpc, NULL);
-		mtk_ddp_comp_start(comp);
+		if (mtk_crtc->fixed_dsc_path) {
+			ret = mtk_ddp_comp_start_checked(comp);
+			if (ret)
+				goto err_stop_components;
+		} else {
+			mtk_ddp_comp_start(comp);
+		}
 	}
 
 	/* Initially configure all planes */
@@ -432,6 +580,20 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 
 	return 0;
 
+err_stop_components:
+	while (--i >= 0)
+		mtk_ddp_comp_stop(mtk_crtc->ddp_comp[i]);
+	mtk_mutex_disable(mtk_crtc->mutex);
+	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
+		if (!mtk_ddp_comp_remove(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
+			mtk_mutex_remove_comp(mtk_crtc->mutex, mtk_crtc->ddp_comp[i]->id);
+err_dsc_path_put:
+	if (mtk_crtc->dsc_path_held) {
+		mtk_mmsys_dsc_path_put(mtk_crtc->mmsys_dev);
+		mtk_crtc->dsc_path_held = false;
+	}
+err_clk_disable:
+	mtk_crtc_ddp_clk_disable(mtk_crtc);
 err_mutex_unprepare:
 	mtk_mutex_unprepare(mtk_crtc->mutex);
 err_pm_runtime_put:
@@ -445,6 +607,21 @@ static void mtk_crtc_ddp_hw_fini(struct mtk_crtc *mtk_crtc)
 	struct drm_crtc *crtc = &mtk_crtc->base;
 	unsigned long flags;
 	int i;
+
+	if (mtk_crtc->fixed_dsc_path) {
+		for (i = mtk_crtc->ddp_comp_nr - 1; i >= 0; i--)
+			mtk_ddp_comp_stop(mtk_crtc->ddp_comp[i]);
+		mtk_mutex_disable(mtk_crtc->mutex);
+		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
+			if (!mtk_ddp_comp_remove(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
+				mtk_mutex_remove_comp(mtk_crtc->mutex,
+						      mtk_crtc->ddp_comp[i]->id);
+		if (mtk_crtc->dsc_path_held) {
+			mtk_mmsys_dsc_path_put(mtk_crtc->mmsys_dev);
+			mtk_crtc->dsc_path_held = false;
+		}
+		goto disable_clocks;
+	}
 
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
 		mtk_ddp_comp_stop(mtk_crtc->ddp_comp[i]);
@@ -469,6 +646,7 @@ static void mtk_crtc_ddp_hw_fini(struct mtk_crtc *mtk_crtc)
 	}
 	if (!mtk_ddp_comp_remove(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
 		mtk_mutex_remove_comp(mtk_crtc->mutex, mtk_crtc->ddp_comp[i]->id);
+disable_clocks:
 	mtk_crtc_ddp_clk_disable(mtk_crtc);
 	mtk_mutex_unprepare(mtk_crtc->mutex);
 
@@ -565,6 +743,9 @@ static void mtk_crtc_update_config(struct mtk_crtc *mtk_crtc, bool needs_vblank)
 	unsigned int pending_planes = 0, pending_async_planes = 0;
 	int i;
 	unsigned long flags;
+
+	if (mtk_crtc->fixed_dsc_path && !mtk_crtc->enabled)
+		return;
 
 	mutex_lock(&mtk_crtc->hw_lock);
 
@@ -792,7 +973,8 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	mtk_crtc_update_output(crtc, state);
 
-	ret = mtk_crtc_ddp_hw_init(mtk_crtc);
+	ret = mtk_crtc_ddp_hw_init(mtk_crtc,
+				   drm_atomic_get_new_crtc_state(state, crtc));
 	if (ret) {
 		mtk_ddp_comp_power_off(comp);
 		return;
@@ -800,6 +982,9 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	drm_crtc_vblank_on(crtc);
 	mtk_crtc->enabled = true;
+	/* Stage 86: switch the fixed DSC path to translated scanout once per boot. */
+	if (mtk_crtc->fixed_dsc_path)
+		mt6878_disp_iommu_schedule_attach();
 }
 
 static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
@@ -853,6 +1038,16 @@ static void mtk_crtc_atomic_begin(struct drm_crtc *crtc,
 	struct drm_device *dev = mtk_crtc->base.dev;
 	unsigned long flags;
 
+	if (mtk_crtc->fixed_dsc_path && !mtk_crtc->enabled) {
+		if (mtk_crtc_state->base.event) {
+			spin_lock_irqsave(&crtc->dev->event_lock, flags);
+			drm_crtc_send_vblank_event(crtc, mtk_crtc_state->base.event);
+			mtk_crtc_state->base.event = NULL;
+			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		}
+		return;
+	}
+
 	if (mtk_crtc->event && mtk_crtc_state->base.event)
 		drm_err(dev, "new event while there is still a pending event\n");
 
@@ -873,6 +1068,9 @@ static void mtk_crtc_atomic_flush(struct drm_crtc *crtc,
 {
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	int i;
+
+	if (mtk_crtc->fixed_dsc_path && !mtk_crtc->enabled)
+		return;
 
 	if (crtc->state->color_mgmt_changed)
 		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
@@ -897,6 +1095,7 @@ static const struct drm_crtc_helper_funcs mtk_crtc_helper_funcs = {
 	.mode_fixup	= mtk_crtc_mode_fixup,
 	.mode_set_nofb	= mtk_crtc_mode_set_nofb,
 	.mode_valid	= mtk_crtc_mode_valid,
+	.atomic_check	= mtk_crtc_atomic_check,
 	.atomic_begin	= mtk_crtc_atomic_begin,
 	.atomic_flush	= mtk_crtc_atomic_flush,
 	.atomic_enable	= mtk_crtc_atomic_enable,
@@ -1007,6 +1206,7 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 		    unsigned int num_conn_routes)
 {
 	struct mtk_drm_private *priv = drm_dev->dev_private;
+	struct device_node *mmsys_node;
 	struct device *dev = drm_dev->dev;
 	struct mtk_crtc *mtk_crtc;
 	unsigned int num_comp_planes = 0;
@@ -1021,6 +1221,13 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 		return 0;
 
 	priv = priv->all_drm_private[priv_data_index];
+	mmsys_node = priv->mmsys_dev->of_node;
+	if (priv->data->fixed_dsc_path &&
+	    (priv_data_index || priv->data->mmsys_dev_num > 1 ||
+	     (!of_device_is_compatible(mmsys_node, "mediatek,mt6878-mmsys0") &&
+	      !of_device_is_compatible(mmsys_node, "mediatek,mt6878-mmsys0-native")) ||
+	     conn_routes || !mtk_crtc_fixed_path_valid(path, path_len, num_conn_routes)))
+		return -EOPNOTSUPP;
 
 	drm_for_each_crtc(tmp, drm_dev)
 		crtc_i++;
@@ -1057,6 +1264,7 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 
 	mtk_crtc->ddp_comp_nr = path_len;
 	mtk_crtc->mmsys_dev = priv->mmsys_dev;
+	mtk_crtc->fixed_dsc_path = priv->data->fixed_dsc_path;
 
 	mtk_crtc->mutex = mtk_mutex_get(priv->mutex_dev);
 	if (IS_ERR(mtk_crtc->mutex)) {

@@ -1030,6 +1030,17 @@ config DRM_PANEL_SAMSUNG_S6E8FC0
 	    M1906F9 (M1906F9SH or M1906F9SI), 6.09 inch 720x1560, found
 	    in the Xiaomi Mi A3 smartphone (xiaomi-laurel).
 
+config DRM_PANEL_SAMSUNG_S6E8FC3X02
+	tristate "Samsung S6E8FC3X02 CMF Phone 1 panel"
+	depends on GPIOLIB && OF && DRM_MIPI_DSI && BACKLIGHT_CLASS_DEVICE
+	select DRM_DISPLAY_HELPER
+	select DRM_DISPLAY_DSC_HELPER
+	help
+	  Say Y or M here to enable the Samsung S6E8FC3X02 1080x2400
+	  DSC panel used by the CMF Phone 1. The initial mode is 60 Hz,
+	  with normal brightness control and no high-brightness mode.
+	  The SoC DSI host, PHY and DSC encoder must also support this panel.
+
 config DRM_PANEL_SAMSUNG_SOFEF00
 	tristate "Samsung SOFEF00 DSI panel controller"
 	depends on GPIOLIB

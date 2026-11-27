@@ -20,6 +20,7 @@ struct drm_crtc;
 struct drm_device;
 struct mtk_plane_state;
 struct drm_crtc_state;
+struct drm_dsc_config;
 
 enum mtk_ddp_comp_type {
 	MTK_DISP_AAL,
@@ -56,7 +57,11 @@ struct mtk_ddp_comp_funcs {
 	void (*config)(struct device *dev, unsigned int w,
 		       unsigned int h, unsigned int vrefresh,
 		       unsigned int bpc, struct cmdq_pkt *cmdq_pkt);
+	int (*config_dsc)(struct device *dev, const struct drm_dsc_config *dsc,
+			  struct cmdq_pkt *cmdq_pkt);
 	void (*start)(struct device *dev);
+	/* On failure, unwind this component; the caller unwinds earlier ones. */
+	int (*start_checked)(struct device *dev);
 	void (*stop)(struct device *dev);
 	void (*register_vblank_cb)(struct device *dev,
 				   void (*vblank_cb)(void *),
@@ -153,6 +158,14 @@ static inline void mtk_ddp_comp_start(struct mtk_ddp_comp *comp)
 {
 	if (comp->funcs && comp->funcs->start)
 		comp->funcs->start(comp->dev);
+}
+
+static inline int mtk_ddp_comp_start_checked(struct mtk_ddp_comp *comp)
+{
+	if (comp->funcs && comp->funcs->start_checked)
+		return comp->funcs->start_checked(comp->dev);
+	mtk_ddp_comp_start(comp);
+	return 0;
 }
 
 static inline void mtk_ddp_comp_stop(struct mtk_ddp_comp *comp)

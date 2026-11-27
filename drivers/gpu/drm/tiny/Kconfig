@@ -215,3 +215,16 @@ config TINYDRM_SHARP_MEMORY
 	  * 4.40" Sharp Memory LCD (LS044Q7DH01)
 
 	  If M is selected the module will be called sharp_memory.
+
+config DRM_CMF_LK_HANDOFF
+	tristate "CMF Phone 1 (MT6878) LK-handoff display"
+	depends on DRM && OF
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	select DRM_CLIENT_SELECTION
+	select DRM_GEM_DMA_HELPER
+	select DRM_KMS_HELPER
+	select GENERIC_ALLOCATOR
+	help
+	  Minimal KMS driver that takes over OVL0_2L from the MT6878
+	  bootloader and keeps the LK-initialised DSI/panel pipeline running.
+
