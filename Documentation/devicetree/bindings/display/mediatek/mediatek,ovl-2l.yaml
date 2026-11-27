@@ -22,6 +22,7 @@ properties:
   compatible:
     oneOf:
       - enum:
+          - mediatek,mt6878-disp-ovl-2l
           - mediatek,mt8183-disp-ovl-2l
           - mediatek,mt8192-disp-ovl-2l
       - items:
@@ -43,6 +44,10 @@ properties:
   clocks:
     items:
       - description: OVL-2L Clock
+
+  memory-region:
+    maxItems: 1
+    description: Reserved coherent scanout pool for MT6878 with direct DMA.
 
   iommus:
     minItems: 1
@@ -84,7 +89,23 @@ required:
   - interrupts
   - power-domains
   - clocks
-  - iommus
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: mediatek,mt6878-disp-ovl-2l
+    then:
+      properties:
+        iommus: false
+        mediatek,gce-client-reg: false
+      required:
+        - memory-region
+    else:
+      properties:
+        memory-region: false
+      required:
+        - iommus
 
 additionalProperties: false
 

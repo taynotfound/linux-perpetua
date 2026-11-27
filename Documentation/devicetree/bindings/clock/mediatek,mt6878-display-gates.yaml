@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/clock/mediatek,mt6878-display-gates.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6878 independent native display gate provider
+
+maintainers:
+  - AngeloGioacchino Del Regno <angelogioacchino.delregno@collabora.com>
+  - Matthias Brugger <mbrugger@suse.com>
+
+description: |
+  Registers MMSYS and MDPSYS clocks before the DISP power domain, avoiding a
+  clock-provider and power-domain registration cycle. The register resource is
+  the MDPSYS configuration bank. MMSYS configuration is shared with the native
+  route controller referenced by mediatek,mmsys. The old MMSYS and MDPSYS clock
+  providers must be disabled. Cold registration requires DISP off.
+  It does not acquire a DISP domain reference; consumers must hold that domain
+  before preparing a gate, except its own power sequence's SMI bootstrap clocks.
+  SPM state is checked before gate-bank access. No gate registers are accessed
+  by initial clock-state queries. This is not firmware takeover.
+  The first clock argument is MT6878_DISPLAY_GATE_MM or MT6878_DISPLAY_GATE_MDP
+  from mediatek,mt6878-display-gates.h; the second is the corresponding existing
+  CLK_MM_* or CLK_MDP_* ID from mediatek,mt6878-clock.h. Failed gate transactions
+  can pin parent references until reboot; this fixed built-in provider does not
+  support dynamic removal.
+
+properties:
+  mediatek,retain-boot-clocks:
+    type: boolean
+    description: |
+      Retain inherited enabled clocks as critical until reboot. Requires
+      coherent live hardware state and fixed built-in ownership. The gate
+      provider also requires retention on its native display voter parent.
+      This is a staged boot-adoption mode; domain adoption is separate.
+
+  compatible:
+    const: mediatek,mt6878-display-gates
+
+  reg:
+    maxItems: 1
+    description: MDPSYS configuration at 0x1f000000.
+
+  mediatek,mmsys:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Native MT6878 MMSYS route controller at 0x14000000.
+
+  mediatek,spm:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Always-on SPM syscon at 0x1c001000 providing DISP status.
+
+  clocks:
+    maxItems: 1
+    description: DISP vote output from the MT6878 display clock voter.
+
+  clock-names:
+    const: disp
+
+  '#clock-cells':
+    const: 2
+
+required:
+  - compatible
+  - reg
+  - mediatek,mmsys
+  - mediatek,spm
+  - clocks
+  - clock-names
+  - '#clock-cells'
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/mediatek,mt6878-display-voter.h>
+
+    clock-controller@1f000000 {
+        compatible = "mediatek,mt6878-display-gates";
+        reg = <0x1f000000 0x1000>;
+        mediatek,mmsys = <&mmsys>;
+        mediatek,spm = <&spm>;
+        clocks = <&display_voter CLK_MT6878_DISP_VOTE>;
+        clock-names = "disp";
+        #clock-cells = <2>;
+    };
