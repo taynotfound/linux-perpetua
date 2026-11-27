@@ -35,6 +35,9 @@ static int mtk_mipi_tx_power_on(struct phy *phy)
 	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
 	int ret;
 
+	if (mipi_tx->driver_data->mipi_tx_power_on)
+		return mipi_tx->driver_data->mipi_tx_power_on(phy);
+
 	/* Power up core and enable PLL */
 	ret = clk_prepare_enable(mipi_tx->pll_hw.clk);
 	if (ret < 0)
@@ -49,6 +52,9 @@ static int mtk_mipi_tx_power_off(struct phy *phy)
 {
 	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
 
+	if (mipi_tx->driver_data->mipi_tx_power_off)
+		return mipi_tx->driver_data->mipi_tx_power_off(phy);
+
 	/* Enable pad tie low, disable DSI Lane LDO outputs */
 	mipi_tx->driver_data->mipi_tx_disable_signal(phy);
 
@@ -58,7 +64,37 @@ static int mtk_mipi_tx_power_off(struct phy *phy)
 	return 0;
 }
 
+static int mtk_mipi_tx_configure(struct phy *phy, union phy_configure_opts *opts)
+{
+	struct mtk_mipi_tx *tx = phy_get_drvdata(phy);
+
+	if (!tx->driver_data->mipi_tx_configure)
+		return -EOPNOTSUPP;
+	return tx->driver_data->mipi_tx_configure(phy, opts);
+}
+
+static int mtk_mipi_tx_calibrate(struct phy *phy)
+{
+	struct mtk_mipi_tx *tx = phy_get_drvdata(phy);
+
+	if (tx->driver_data->mipi_tx_calibrate)
+		return tx->driver_data->mipi_tx_calibrate(phy);
+	return 0;
+}
+
+static int mtk_mipi_tx_exit(struct phy *phy)
+{
+	struct mtk_mipi_tx *tx = phy_get_drvdata(phy);
+
+	if (tx->driver_data->mipi_tx_exit)
+		return tx->driver_data->mipi_tx_exit(phy);
+	return 0;
+}
+
 static const struct phy_ops mtk_mipi_tx_ops = {
+	.configure = mtk_mipi_tx_configure,
+	.calibrate = mtk_mipi_tx_calibrate,
+	.exit = mtk_mipi_tx_exit,
 	.power_on = mtk_mipi_tx_power_on,
 	.power_off = mtk_mipi_tx_power_off,
 	.owner = THIS_MODULE,
@@ -120,6 +156,7 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
 	mipi_tx = devm_kzalloc(dev, sizeof(*mipi_tx), GFP_KERNEL);
 	if (!mipi_tx)
 		return -ENOMEM;
+	mipi_tx->dev = dev;
 
 	mipi_tx->driver_data = of_device_get_match_data(dev);
 	if (!mipi_tx->driver_data)
@@ -155,6 +192,12 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "Failed to read clock-output-names\n");
 
+	if (mipi_tx->driver_data->mipi_tx_init) {
+		ret = mipi_tx->driver_data->mipi_tx_init(mipi_tx);
+		if (ret)
+			return ret;
+	}
+
 	clk_init.ops = mipi_tx->driver_data->mipi_tx_clk_ops;
 
 	mipi_tx->pll_hw.init = &clk_init;
@@ -172,8 +215,6 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
 	if (IS_ERR(phy_provider))
 		return PTR_ERR(phy_provider);
 
-	mipi_tx->dev = dev;
-
 	mtk_mipi_tx_get_calibration_datal(mipi_tx);
 
 	return devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, &mipi_tx->pll_hw);
@@ -183,6 +224,7 @@ static const struct of_device_id mtk_mipi_tx_match[] = {
 	{ .compatible = "mediatek,mt2701-mipi-tx", .data = &mt2701_mipitx_data },
 	{ .compatible = "mediatek,mt8173-mipi-tx", .data = &mt8173_mipitx_data },
 	{ .compatible = "mediatek,mt8183-mipi-tx", .data = &mt8183_mipitx_data },
+	{ .compatible = "mediatek,mt6878-mipi-tx", .data = &mt6878_mipitx_data },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, mtk_mipi_tx_match);
