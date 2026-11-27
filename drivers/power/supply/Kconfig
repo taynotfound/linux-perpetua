@@ -1186,4 +1186,12 @@ config MACSMC_POWER
 
 	  Say Y or M here if you have an Apple Silicon based Mac.
 
+config BATTERY_CMF_MT6375
+	tristate "CMF Phone 1 MT6375 battery telemetry"
+	depends on I2C
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	help
+	  Battery and USB input telemetry for the CMF Phone 1 from the
+	  MT6375 PMU and fuel gauge on I2C bus 5, with estimated capacity.
+
 endif # POWER_SUPPLY
