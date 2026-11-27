@@ -121,6 +121,15 @@ config MTK_T7XX
 
 	  If unsure, say N.
 
+config MTK_CCCI
+	tristate "MediaTek MT6878 CCCI modem driver"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on OF
+	select MFD_SYSCON
+	help
+	  CCIF/DPMAIF control and data path for the MT6878 integrated modem
+	  (CMF Phone), exposing WWAN AT/MBIM ports and a network device.
+
 endif # WWAN
 
 endmenu
