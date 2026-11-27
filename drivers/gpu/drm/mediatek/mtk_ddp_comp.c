@@ -17,6 +17,7 @@
 #include "mtk_crtc.h"
 #include "mtk_ddp_comp.h"
 #include "mtk_disp_drv.h"
+#include "mtk_disp_dsc.h"
 #include "mtk_drm_drv.h"
 #include "mtk_plane.h"
 
@@ -64,6 +65,7 @@ struct mtk_ddp_comp_dev {
 	struct clk *clk;
 	void __iomem *regs;
 	struct cmdq_client_reg cmdq_reg;
+	bool dsc_configured;
 };
 
 void mtk_ddp_write(struct cmdq_pkt *cmdq_pkt, unsigned int value,
@@ -316,8 +318,46 @@ static const struct mtk_ddp_comp_funcs ddp_dsc = {
 	.stop = mtk_dsc_stop,
 };
 
+static int mtk_dsc_mt6878_config(struct device *dev,
+				const struct drm_dsc_config *dsc,
+				struct cmdq_pkt *cmdq_pkt)
+{
+	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
+	int ret;
+
+	ret = mt6878_dsc_configure(priv->regs, &priv->cmdq_reg, dsc, cmdq_pkt);
+	priv->dsc_configured = !ret;
+	return ret;
+}
+
+static void mtk_dsc_mt6878_start(struct device *dev)
+{
+	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
+
+	if (WARN_ON(!priv->dsc_configured))
+		return;
+	mt6878_dsc_start(priv->regs, &priv->cmdq_reg, NULL);
+}
+
+static void mtk_dsc_mt6878_stop(struct device *dev)
+{
+	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
+
+	mt6878_dsc_stop(priv->regs, &priv->cmdq_reg, NULL);
+	priv->dsc_configured = false;
+}
+
+static const struct mtk_ddp_comp_funcs ddp_dsc_mt6878 = {
+	.clk_enable = mtk_ddp_clk_enable,
+	.clk_disable = mtk_ddp_clk_disable,
+	.config_dsc = mtk_dsc_mt6878_config,
+	.start = mtk_dsc_mt6878_start,
+	.stop = mtk_dsc_mt6878_stop,
+};
+
 static const struct mtk_ddp_comp_funcs ddp_dsi = {
 	.start = mtk_dsi_ddp_start,
+	.start_checked = mtk_dsi_ddp_start_checked,
 	.stop = mtk_dsi_ddp_stop,
 	.encoder_index = mtk_dsi_encoder_index,
 };
@@ -655,6 +695,10 @@ int mtk_ddp_comp_init(struct device *dev, struct device_node *node, struct mtk_d
 	 */
 	if (!node)
 		return 0;
+
+	if (type == MTK_DISP_DSC &&
+	    of_device_is_compatible(node, "mediatek,mt6878-disp-dsc"))
+		comp->funcs = &ddp_dsc_mt6878;
 
 	comp_pdev = of_find_device_by_node(node);
 	if (!comp_pdev) {
