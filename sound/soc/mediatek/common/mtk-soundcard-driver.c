@@ -180,6 +180,11 @@ const struct snd_soc_ops mtk_soundcard_common_capture_ops = {
 };
 EXPORT_SYMBOL_GPL(mtk_soundcard_common_capture_ops);
 
+static void mtk_soundcard_put_codec_refs(void *data)
+{
+	clean_card_reference(data);
+}
+
 int mtk_soundcard_common_probe(struct platform_device *pdev)
 {
 	struct device_node *platform_node, *adsp_node, *accdet_node;
@@ -323,10 +328,15 @@ int mtk_soundcard_common_probe(struct platform_device *pdev)
 	}
 	snd_soc_card_set_drvdata(card, soc_card_data);
 
-	ret = devm_snd_soc_register_card(&pdev->dev, card);
+	/* ASoC may bind the card later, when the remaining DAIs appear. */
+	if (!needs_legacy_probe) {
+		ret = devm_add_action_or_reset(&pdev->dev,
+					       mtk_soundcard_put_codec_refs, card);
+		if (ret)
+			goto err_restore_dais;
+	}
 
-	if (!needs_legacy_probe)
-		clean_card_reference(card);
+	ret = devm_snd_soc_register_card(&pdev->dev, card);
 
 	if (ret) {
 		dev_err_probe(&pdev->dev, ret, "Cannot register card\n");
