@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/rtc/mediatek,mt6685-rtc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6685 PMIC RTC
+
+maintainers:
+  - CMF mainline <cmf-mainline@users.noreply.github.com>
+
+description:
+  Real-time clock in the MT6685 PMIC, accessed through the parent SPMI device.
+  The parent describes child addresses as PMIC register offsets with no size.
+
+allOf:
+  - $ref: rtc.yaml#
+
+properties:
+  compatible:
+    const: mediatek,mt6685-rtc
+
+  reg:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+
+unevaluatedProperties: false
