@@ -590,6 +590,9 @@ enum {
 struct aw88261 {
 	struct aw_device *aw_pa;
 	struct mutex lock;
+	struct mutex fw_lock;		/* serializes late tuning-file loads */
+	struct delayed_work fw_work;
+	unsigned int fw_tries;
 	struct gpio_desc *reset_gpio;
 	struct regmap *regmap;
 	struct aw_container *aw_cfg;
