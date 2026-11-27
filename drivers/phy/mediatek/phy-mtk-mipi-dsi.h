@@ -16,7 +16,15 @@
 #include <linux/phy/phy.h>
 #include <linux/slab.h>
 
+struct mtk_mipi_tx;
+
 struct mtk_mipitx_data {
+	int (*mipi_tx_power_on)(struct phy *phy);
+	int (*mipi_tx_power_off)(struct phy *phy);
+	int (*mipi_tx_init)(struct mtk_mipi_tx *mipi_tx);
+	int (*mipi_tx_configure)(struct phy *phy, union phy_configure_opts *opts);
+	int (*mipi_tx_calibrate)(struct phy *phy);
+	int (*mipi_tx_exit)(struct phy *phy);
 	const u32 mppll_preserve;
 	const struct clk_ops *mipi_tx_clk_ops;
 	void (*mipi_tx_enable_signal)(struct phy *phy);
@@ -30,6 +38,7 @@ struct mtk_mipi_tx {
 	u32 mipitx_drive;
 	bool de_emphasis;
 	u32 rt_code[5];
+	void *priv;
 	const struct mtk_mipitx_data *driver_data;
 	struct clk_hw pll_hw;
 };
@@ -44,4 +53,6 @@ extern const struct mtk_mipitx_data mt2701_mipitx_data;
 extern const struct mtk_mipitx_data mt8173_mipitx_data;
 extern const struct mtk_mipitx_data mt8183_mipitx_data;
 extern const struct mtk_mipitx_data mt8196_mipitx_data;
+extern const struct mtk_mipitx_data mt6878_mipitx_data;
+
 #endif
