@@ -20,6 +20,8 @@
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeirq.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regmap.h>
 
 #define MTK_PMIC_RST_DU_MASK	GENMASK(9, 8)
@@ -60,6 +62,7 @@ struct mtk_pmic_regs {
 	u32 pmic_rst_reg;
 	u32 rst_lprst_mask; /* Long-press reset timeout bitmask */
 	bool key_release_irq;
+	bool report_irq_edges;
 };
 
 static const struct mtk_pmic_regs mt6397_regs = {
@@ -138,18 +141,9 @@ static const struct mtk_pmic_regs mt6359_regs = {
 	.key_release_irq = true,
 };
 
-/*
- * The bootloader sets up the long-press reset, which on this PMIC is
- * spread over two registers; it is left as it is.
- */
 static const struct mtk_pmic_regs mt6363_regs = {
-	.keys_regs[MTK_PMIC_PWRKEY_INDEX] =
-		MTK_PMIC_KEYS_REGS(MTK_PMIC_MT6363_TOPSTATUS,
-				   0x2, MTK_PMIC_MT6363_PSC_TOP_INT_CON0, 0x9, 0),
-	.keys_regs[MTK_PMIC_HOMEKEY_INDEX] =
-		MTK_PMIC_KEYS_REGS(MTK_PMIC_MT6363_TOPSTATUS,
-				   0x8, MTK_PMIC_MT6363_PSC_TOP_INT_CON0, 0x12, 0),
 	.key_release_irq = true,
+	.report_irq_edges = true,
 };
 
 struct mtk_pmic_keys_info {
@@ -159,6 +153,7 @@ struct mtk_pmic_keys_info {
 	int irq;
 	int irq_r; /* optional: release irq if different */
 	bool wakeup:1;
+	bool report_irq_edges:1;
 };
 
 struct mtk_pmic_keys {
@@ -224,13 +219,19 @@ static void mtk_pmic_keys_lp_reset_setup(struct mtk_pmic_keys *keys,
 static irqreturn_t mtk_pmic_keys_irq_handler_thread(int irq, void *data)
 {
 	struct mtk_pmic_keys_info *info = data;
-	u32 key_deb, pressed;
+	u32 key_deb;
+	bool pressed;
+	int ret;
 
-	regmap_read(info->keys->regmap, info->regs->deb_reg, &key_deb);
+	if (info->report_irq_edges) {
+		pressed = irq == info->irq;
+	} else {
+		ret = regmap_read(info->keys->regmap, info->regs->deb_reg, &key_deb);
+		if (ret)
+			return IRQ_NONE;
 
-	key_deb &= info->regs->deb_mask;
-
-	pressed = !key_deb;
+		pressed = !(key_deb & info->regs->deb_mask);
+	}
 
 	input_report_key(info->keys->input_dev, info->keycode, pressed);
 	input_sync(info->keys->input_dev);
@@ -244,19 +245,23 @@ static irqreturn_t mtk_pmic_keys_irq_handler_thread(int irq, void *data)
 static int mtk_pmic_key_setup(struct mtk_pmic_keys *keys,
 		struct mtk_pmic_keys_info *info)
 {
+	unsigned long flags = IRQF_ONESHOT;
 	int ret;
 
 	info->keys = keys;
 
-	ret = regmap_update_bits(keys->regmap, info->regs->intsel_reg,
-				 info->regs->intsel_mask,
-				 info->regs->intsel_mask);
-	if (ret < 0)
-		return ret;
+	if (!info->report_irq_edges) {
+		flags |= IRQF_TRIGGER_HIGH;
+		ret = regmap_update_bits(keys->regmap, info->regs->intsel_reg,
+					 info->regs->intsel_mask,
+					 info->regs->intsel_mask);
+		if (ret < 0)
+			return ret;
+	}
 
 	ret = devm_request_threaded_irq(keys->dev, info->irq, NULL,
 					mtk_pmic_keys_irq_handler_thread,
-					IRQF_ONESHOT | IRQF_TRIGGER_HIGH,
+					flags,
 					"mtk-pmic-keys", info);
 	if (ret) {
 		dev_err(keys->dev, "Failed to request IRQ: %d: %d\n",
@@ -267,7 +272,7 @@ static int mtk_pmic_key_setup(struct mtk_pmic_keys *keys,
 	if (info->irq_r > 0) {
 		ret = devm_request_threaded_irq(keys->dev, info->irq_r, NULL,
 						mtk_pmic_keys_irq_handler_thread,
-						IRQF_ONESHOT | IRQF_TRIGGER_HIGH,
+						flags,
 						"mtk-pmic-keys", info);
 		if (ret) {
 			dev_err(keys->dev, "Failed to request IRQ_r: %d: %d\n",
@@ -391,11 +396,13 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	keys->dev = &pdev->dev;
-	/* SPMI PMICs keep their regmap on the PMIC device itself. */
-	keys->regmap = dev_get_regmap(pdev->dev.parent, NULL);
-	if (!keys->regmap)
-		keys->regmap = pmic_chip->regmap;
 	mtk_pmic_regs = of_id->data;
+	if (mtk_pmic_regs == &mt6363_regs)
+		keys->regmap = dev_get_regmap(pdev->dev.parent, NULL);
+	else if (pmic_chip)
+		keys->regmap = pmic_chip->regmap;
+	if (!keys->regmap)
+		return -EPROBE_DEFER;
 
 	keys->input_dev = input_dev = devm_input_allocate_device(keys->dev);
 	if (!input_dev) {
@@ -403,7 +410,8 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	}
 
-	input_dev->name = "mtk-pmic-keys";
+	input_dev->name = mtk_pmic_regs == &mt6363_regs ?
+			  "MT6363 PMIC keys" : "mtk-pmic-keys";
 	input_dev->id.bustype = BUS_HOST;
 	input_dev->id.vendor = 0x0001;
 	input_dev->id.product = 0x0001;
@@ -416,7 +424,8 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	for_each_child_of_node_scoped(node, child) {
+	for_each_available_child_of_node_scoped(node, child) {
+		keys->keys[index].report_irq_edges = mtk_pmic_regs->report_irq_edges;
 		keys->keys[index].regs = &mtk_pmic_regs->keys_regs[index];
 
 		error = mtk_pmic_keys_get_irqs(pdev, child, &keys->keys[index],
@@ -434,12 +443,22 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 			return error;
 		}
 
-		if (of_property_read_bool(child, "wakeup-source"))
-			keys->keys[index].wakeup = true;
-
 		error = mtk_pmic_key_setup(keys, &keys->keys[index]);
 		if (error)
 			return error;
+
+		if (of_property_read_bool(child, "wakeup-source")) {
+			if (mtk_pmic_regs == &mt6363_regs && index == MTK_PMIC_PWRKEY_INDEX) {
+				error = devm_device_init_wakeup(keys->dev);
+				if (error)
+					return error;
+				error = devm_pm_set_wake_irq(keys->dev, keys->keys[index].irq);
+				if (error)
+					return error;
+			} else if (mtk_pmic_regs != &mt6363_regs) {
+				keys->keys[index].wakeup = true;
+			}
+		}
 
 		index++;
 	}
@@ -451,7 +470,8 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 		return error;
 	}
 
-	mtk_pmic_keys_lp_reset_setup(keys, mtk_pmic_regs);
+	if (mtk_pmic_regs->rst_lprst_mask)
+		mtk_pmic_keys_lp_reset_setup(keys, mtk_pmic_regs);
 
 	platform_set_drvdata(pdev, keys);
 
