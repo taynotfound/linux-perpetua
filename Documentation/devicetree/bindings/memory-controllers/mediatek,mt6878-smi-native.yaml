@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/memory-controllers/mediatek,mt6878-smi-native.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6878 native display SMI Gen3 commons
+
+maintainers:
+  - Yong Wu <yong.wu@mediatek.com>
+
+description: |
+  The display common at 0x1e801000 has two independent sub-common suppliers,
+  SSC0 at 0x1e807000 and SSC1 at 0x1e808000. The GCE 3x1 sub-common at
+  0x1e809000 depends on the display common. All four 4 KiB banks belong to MM_INFRA. These profiles have no separate clock inputs. This is
+  a native ownership interface, without the vendor initialization-on-probe
+  or decoupled-power properties. The native display power provider must
+  already have established exclusive, cold ownership; firmware takeover is
+  not performed by these nodes. System sleep and live removal are unsupported.
+
+properties:
+  compatible:
+    enum:
+      - mediatek,mt6878-smi-common-native
+      - mediatek,mt6878-smi-sub-common-native
+      - mediatek,mt6878-smi-gce-sub-common-native
+
+  reg:
+    maxItems: 1
+
+  power-domains:
+    maxItems: 1
+    description: |
+      The dedicated mediatek,mt6878-display-power-controller provider with
+      one argument, MM_INFRA (7), shared by the common and both suppliers.
+
+  mediatek,smi-suppliers:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    minItems: 1
+    maxItems: 2
+    items:
+      maxItems: 1
+    description: |
+      Display common references SSC0 then SSC1. The GCE sub-common references
+      display common. Each consumer holds explicit runtime references to its
+      suppliers while active.
+
+required:
+  - compatible
+  - reg
+  - power-domains
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6878-smi-common-native
+    then:
+      properties:
+        mediatek,smi-suppliers:
+          minItems: 2
+      required:
+        - mediatek,smi-suppliers
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6878-smi-gce-sub-common-native
+    then:
+      properties:
+        mediatek,smi-suppliers:
+          maxItems: 1
+      required:
+        - mediatek,smi-suppliers
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6878-smi-sub-common-native
+    then:
+      properties:
+        mediatek,smi-suppliers: false
+
+additionalProperties: false

@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/arm/mediatek/mediatek,mt6878-mmsys0-native.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6878 native MMSYS route controller
+
+maintainers:
+  - Matthias Brugger <matthias.bgg@gmail.com>
+  - AngeloGioacchino Del Regno <angelogioacchino.delregno@collabora.com>
+
+description:
+  Powered MMSYS route and DSI-lane controller. Gate clocks are registered by
+  the independent mediatek,mt6878-display-gates provider, which shares this
+  configuration bank. This node does not register a clock-provider child.
+  This split permits DISP registration before the powered controller probes.
+
+properties:
+  compatible:
+    const: mediatek,mt6878-mmsys0-native
+
+  reg:
+    maxItems: 1
+
+  clocks:
+    maxItems: 1
+    description: Top-level DISP vote supplying the configuration bus.
+
+  clock-names:
+    const: bus
+
+  power-domains:
+    maxItems: 1
+    description: DISP power domain.
+
+required:
+  - compatible
+  - reg
+  - clocks
+  - clock-names
+  - power-domains
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/mediatek,mt6878-display-voter.h>
+    #include <dt-bindings/power/mediatek,mt6878-power.h>
+
+    system-controller@14000000 {
+        compatible = "mediatek,mt6878-mmsys0-native";
+        reg = <0x14000000 0x1000>;
+        clocks = <&display_voter CLK_MT6878_DISP_VOTE>;
+        clock-names = "bus";
+        power-domains = <&display_power MT6878_POWER_DOMAIN_DISP>;
+    };

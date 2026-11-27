@@ -27,6 +27,8 @@ properties:
               - mediatek,mt6779-mmsys
               - mediatek,mt6795-mmsys
               - mediatek,mt6797-mmsys
+              - mediatek,mt6878-mmsys0
+              - mediatek,mt6878-mmsys0-native
               - mediatek,mt8167-mmsys
               - mediatek,mt8173-mmsys
               - mediatek,mt8183-mmsys
@@ -58,6 +60,13 @@ properties:
           - const: mediatek,mt8195-vdosys0
           - const: mediatek,mt8195-mmsys
           - const: syscon
+
+  clocks:
+    maxItems: 1
+
+  clock-names:
+    items:
+      - const: bus
 
   reg:
     maxItems: 1
@@ -124,7 +133,45 @@ properties:
 required:
   - compatible
   - reg
-  - "#clock-cells"
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - mediatek,mt6878-mmsys0
+              - mediatek,mt6878-mmsys0-native
+      required:
+        - compatible
+    then:
+      required:
+        - clocks
+        - clock-names
+        - power-domains
+      properties:
+        clocks:
+          description: Clock supplying the MMSYS configuration bus.
+        power-domains:
+          maxItems: 1
+    else:
+      properties:
+        clocks: false
+        clock-names: false
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6878-mmsys0-native
+    then:
+      properties:
+        '#clock-cells': false
+        mboxes: false
+        mediatek,gce-client-reg: false
+    else:
+      required:
+        - '#clock-cells'
 
 additionalProperties: false
 

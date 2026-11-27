@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/clock/mediatek,mt6878-display-clock-voter.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6878 display clock voter
+
+maintainers:
+  - AngeloGioacchino Del Regno <angelogioacchino.delregno@collabora.com>
+  - Matthias Brugger <mbrugger@suse.com>
+
+description: |
+  Two clock vote gates parented by the existing TOPCKGEN DISP0 and MMINFRA
+  selectors. The voter writes separate HWV vote registers and waits for the
+  corresponding TOPCKGEN physical gate to open. Existing mux IDs and operations
+  are unchanged. Output IDs are defined in mediatek,mt6878-display-voter.h.
+  Both votes must be idle and unowned for cold registration. This fixed built-in
+  provider cannot be removed while a failed transaction retains parent clocks;
+  recovery of a latched fault requires reboot. It does not perform firmware
+  display takeover or provide power ownership for downstream gate providers.
+
+properties:
+  mediatek,retain-boot-clocks:
+    type: boolean
+    description: |
+      Retain inherited enabled clocks as critical until reboot. Requires
+      coherent live hardware state and fixed built-in ownership. The gate
+      provider also requires retention on its native display voter parent.
+      This is a staged boot-adoption mode; domain adoption is separate.
+
+  mediatek,acquire-boot-clock-votes:
+    type: boolean
+    description: |
+      Add missing AP votes for both physically enabled boot clocks. Use only
+      after firmware has transferred clock control and the boot owner will
+      preserve the live clock state through acquisition. Requires retained
+      registration. The provider pins the upstream references and rate
+      protection before adding votes and keeps them until reboot.
+
+  compatible:
+    const: mediatek,mt6878-display-clock-voter
+
+  mediatek,topckgen:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: MT6878 TOPCKGEN syscon also supplying both input clocks.
+
+  mediatek,hardware-voter:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Separate hardware voter syscon register bank.
+
+  clocks:
+    items:
+      - description: TOPCKGEN CLK_TOP_DISP0_SEL input.
+      - description: TOPCKGEN CLK_TOP_MMINFRA_SEL input.
+
+  clock-names:
+    items:
+      - const: disp
+      - const: mminfra
+
+  '#clock-cells':
+    const: 1
+
+required:
+  - compatible
+  - mediatek,topckgen
+  - mediatek,hardware-voter
+  - clocks
+  - clock-names
+  - '#clock-cells'
+
+dependencies:
+  mediatek,acquire-boot-clock-votes: ["mediatek,retain-boot-clocks"]
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/mediatek,mt6878-clock.h>
+
+    clock-controller {
+        compatible = "mediatek,mt6878-display-clock-voter";
+        mediatek,topckgen = <&topckgen>;
+        mediatek,hardware-voter = <&hwv>;
+        clocks = <&topckgen CLK_TOP_DISP0_SEL>,
+                 <&topckgen CLK_TOP_MMINFRA_SEL>;
+        clock-names = "disp", "mminfra";
+        #clock-cells = <1>;
+    };
