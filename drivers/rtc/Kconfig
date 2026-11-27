@@ -1960,8 +1960,8 @@ config RTC_DRV_MT6685
 	tristate "MediaTek MT6685 PMIC RTC"
 	depends on OF && SPMI
 	help
-	  Enable read access to the real-time clock in the MediaTek MT6685
-	  PMIC over SPMI. This driver supports reading the clock counters.
+	  Enable the real-time clock in the MediaTek MT6685 PMIC over SPMI.
+	  This driver supports reading and setting the clock.
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called rtc-mt6685.
