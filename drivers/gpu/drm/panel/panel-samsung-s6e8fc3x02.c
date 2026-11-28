@@ -29,6 +29,7 @@ struct s6e8fc3x02 {
 	struct gpio_desc *vci_en;
 	struct mutex lock;
 	bool prepared;
+	bool backlight_unblank;
 };
 
 static const struct drm_dsc_config s6e8fc3x02_dsc = {
@@ -210,6 +211,7 @@ static int s6e8fc3x02_unprepare(struct drm_panel *panel)
 		mipi_dsi_msleep(&dsi_ctx, 160);
 		s6e8fc3x02_power_off(ctx);
 		ctx->prepared = false;
+		ctx->backlight_unblank = false;
 	}
 	mutex_unlock(&ctx->lock);
 
@@ -278,6 +280,7 @@ static int s6e8fc3x02_bl_update_status(struct backlight_device *bl)
 	u16 level = backlight_get_brightness(bl);
 	u8 brightness[] = { 0x51, 0x00, 0x00 };
 	unsigned long flags;
+	bool unblank = !backlight_is_blank(bl);
 
 	/* Preserve the panel vendor's normal-brightness exclusion range. */
 	if (level >= 417 && level <= 424)
@@ -292,10 +295,14 @@ static int s6e8fc3x02_bl_update_status(struct backlight_device *bl)
 	/* The vendor backlight command pack is sent in HS mode. */
 	flags = ctx->dsi->mode_flags;
 	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	/* The panel bridge also calls this for its backlight power changes. */
+	if (unblank && ctx->backlight_unblank)
+		ctx->dsi->mode_flags |= MIPI_DSI_MODE_VIDEO_CMD;
 	s6e8fc3x02_write_seq(&dsi_ctx, 0x53, 0x20);
 	s6e8fc3x02_write(&dsi_ctx, brightness, sizeof(brightness));
 	s6e8fc3x02_write_seq(&dsi_ctx, 0xf7, 0x0b);
 	ctx->dsi->mode_flags = flags;
+	ctx->backlight_unblank = unblank && !dsi_ctx.accum_err;
 out:
 	mutex_unlock(&ctx->lock);
 	return dsi_ctx.accum_err;

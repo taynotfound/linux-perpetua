@@ -20,6 +20,8 @@ struct drm_dsc_picture_parameter_set;
 #define MIPI_DSI_MSG_REQ_ACK	BIT(0)
 /* use Low Power Mode to transmit message */
 #define MIPI_DSI_MSG_USE_LPM	BIT(1)
+/* allow a host to send this write while its video stream is running */
+#define MIPI_DSI_MSG_VIDEO_CMD	BIT(2)
 
 /**
  * struct mipi_dsi_msg - read/write DSI buffer
@@ -138,6 +140,8 @@ struct mipi_dsi_host *of_find_mipi_dsi_host_by_node(struct device_node *node);
 #define MIPI_DSI_MODE_LPM		BIT(11)
 /* transmit data ending at the same time for all lanes within one hsync */
 #define MIPI_DSI_HS_PKT_END_ALIGNED	BIT(12)
+/* allow commands to be inserted in the current video stream */
+#define MIPI_DSI_MODE_VIDEO_CMD		BIT(13)
 
 enum mipi_dsi_pixel_format {
 	MIPI_DSI_FMT_RGB888,
