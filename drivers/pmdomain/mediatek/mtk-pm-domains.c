@@ -27,6 +27,7 @@
 #include "mt6795-pm-domains.h"
 #include "mt6878-pm-domains.h"
 #include "mt6878-display-pm-domains.h"
+#include "mt6878-camera-pm-domains.h"
 #include "mt6893-pm-domains.h"
 #include "mt8167-pm-domains.h"
 #include "mt8173-pm-domains.h"
@@ -2079,6 +2080,10 @@ static const struct of_device_id scpsys_of_match[] = {
 		.data = &mt6795_scpsys_data,
 	},
 	{
+		.compatible = "mediatek,mt6878-camera-power-controller",
+		.data = &mt6878_camera_scpsys_data,
+	},
+	{
 		.compatible = "mediatek,mt6878-display-power-controller",
 		.data = &mt6878_display_scpsys_data,
 	},
@@ -2140,6 +2145,32 @@ static const struct of_device_id scpsys_of_match[] = {
 	},
 	{ }
 };
+
+/*
+ * The camera controller's top-level domains sit below a domain of another
+ * controller (mm-infra, from the display controller), named by its own
+ * power-domains property.
+ */
+static int scpsys_link_parent_domain(struct device_node *np)
+{
+	struct of_phandle_args parent, child = { .np = np, .args_count = 1 };
+	int ret;
+
+	ret = of_parse_phandle_with_args(np, "power-domains", "#power-domain-cells", 0, &parent);
+	if (ret)
+		return ret == -ENOENT ? 0 : ret;
+
+	for_each_available_child_of_node_scoped(np, node) {
+		ret = of_property_read_u32(node, "reg", &child.args[0]);
+		if (!ret)
+			ret = of_genpd_add_subdomain(&parent, &child);
+		if (ret)
+			break;
+	}
+	of_node_put(parent.np);
+
+	return ret;
+}
 
 static int scpsys_probe(struct platform_device *pdev)
 {
@@ -2229,6 +2260,12 @@ static int scpsys_probe(struct platform_device *pdev)
 	ret = of_genpd_add_provider_onecell(np, &scpsys->pd_data);
 	if (ret) {
 		dev_err(dev, "failed to add provider: %d\n", ret);
+		goto err_cleanup_domains;
+	}
+
+	ret = scpsys_link_parent_domain(np);
+	if (ret) {
+		of_genpd_del_provider(np);
 		goto err_cleanup_domains;
 	}
 
