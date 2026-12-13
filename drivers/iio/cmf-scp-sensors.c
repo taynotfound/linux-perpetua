@@ -402,8 +402,10 @@ static int sensor_read_list(struct cmf_scp *scp)
 		if (record[0] == SENSOR_ACCEL &&
 		    !strncmp((const char *)record + 8, "icm4n607_acc", 16))
 			scp->accel_gain = get_unaligned_le32(record + 4);
+		/* Phones of the same model ship either light sensor. */
 		if (record[0] == SENSOR_LIGHT &&
-		    !strncmp((const char *)record + 8, "ltr569_als", 16))
+		    (!strncmp((const char *)record + 8, "ltr569_als", 16) ||
+		     !strncmp((const char *)record + 8, "sip3510_als", 16)))
 			scp->light_gain = get_unaligned_le32(record + 4);
 	}
 	if (!scp->accel_gain || scp->accel_gain > INT_MAX ||
