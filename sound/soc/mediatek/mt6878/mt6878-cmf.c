@@ -214,6 +214,11 @@ SND_SOC_DAILINK_DEFS(pcm1,
 		     DAILINK_COMP_ARRAY(COMP_CPU("PCM 1")),
 		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
 		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+/* Bluetooth SCO voice through connsys SRAM; platform from mediatek,bt-cvsd */
+SND_SOC_DAILINK_DEFS(btcvsd,
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
 static struct snd_soc_dai_link mt6878_cmf_dai_links[] = {
 	/* Front End DAI links */
@@ -273,18 +278,32 @@ static struct snd_soc_dai_link mt6878_cmf_dai_links[] = {
 		.ignore_suspend = 1,
 		SND_SOC_DAILINK_REG(pcm1),
 	},
+	/* last: the probe drops it when the devicetree has no bt-cvsd */
+	{
+		.name = "BTCVSD",
+		.stream_name = "BTCVSD",
+		SND_SOC_DAILINK_REG(btcvsd),
+	},
 };
 
 static int mt6878_cmf_soc_card_probe(struct mtk_soc_card_data *soc_card_data,
 					bool legacy)
 {
 	struct snd_soc_card *card = soc_card_data->card_data->card;
+	struct snd_soc_dai_link *bt = &card->dai_link[card->num_links - 1];
+	struct device_node *np;
 
 	/* the codec links and the routing must come from the devicetree */
 	if (legacy)
 		return dev_err_probe(card->dev, -EINVAL,
 				     "audio-routing missing\n");
 
+	np = of_parse_phandle(card->dev->of_node, "mediatek,bt-cvsd", 0);
+	if (!np) {
+		card->num_links--;
+		return 0;
+	}
+	bt->platforms->of_node = np;
 	return 0;
 }
 
