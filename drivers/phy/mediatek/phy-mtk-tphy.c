@@ -897,6 +897,7 @@ static int u2_phy_software_role_switch_init(struct mtk_phy_instance *instance)
 	int mode;
 
 	instance->sw_get_retries = 0;
+	INIT_DELAYED_WORK(&instance->dr_work, u2_phy_role_switch_work);
 
 	ep = fwnode_graph_get_endpoint_by_id(dev_fwnode(&instance->phy->dev),
 					     0,
@@ -927,8 +928,6 @@ static int u2_phy_software_role_switch_init(struct mtk_phy_instance *instance)
 	else
 		u2_phy_instance_role_set(instance, USB_ROLE_DEVICE);
 
-	INIT_DELAYED_WORK(&instance->dr_work, u2_phy_role_switch_work);
-
 	return 0;
 }
 
@@ -942,8 +941,11 @@ static void u2_phy_instance_init(struct mtk_tphy *tphy,
 
 	if (instance->software_role_switch) {
 		ret = u2_phy_software_role_switch_init(instance);
-		if (ret)
+		if (ret) {
 			dev_warn(&instance->phy->dev, "failed to initialize role switching\n");
+			/* power_on() starts dr_work only while this is NULL */
+			instance->role_switch = ERR_PTR(ret);
+		}
 	}
 
 	/* switch to USB function, and enable usb pll */
