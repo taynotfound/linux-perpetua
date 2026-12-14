@@ -150,6 +150,7 @@ static const struct regulator_desc mt6369_rf_rails[] = {
 	MT636X_RF_LDO(2, "vant18", 0x1cb2, 0x1e09, mt636x_rfio_uv),
 	MT636X_RF_LDO(3, "vmc", 0x1ca4, 0x1dad, mt6369_vcn33_uv),
 	MT636X_RF_LDO(5, "vtp", 0x1c15, 0x1da5, mt6369_vcn33_uv),
+	MT636X_RF_LDO(6, "vfp", 0x1c07, 0x1da1, mt6369_vcn33_uv),
 	{
 		.id = 4, .name = "vmch-eint-low", .of_match = "vmch-eint-low",
 		.regulators_node = "regulators", .type = REGULATOR_VOLTAGE,
