@@ -6,6 +6,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
@@ -404,6 +405,36 @@ static const struct power_supply_desc usb_desc = {
 	.get_property = usb_property,
 };
 
+static bool sleep_on_charger;
+module_param(sleep_on_charger, bool, 0644);
+MODULE_PARM_DESC(sleep_on_charger, "Allow system sleep with a charger connected (testing)");
+
+/*
+ * No system sleep while a charger is connected: the limits above follow the
+ * battery temperature only while this polls, and nothing wakes the system to
+ * poll. Denial's own policy keeps a plugged-in phone awake; this catches the
+ * other ways in.
+ */
+static int cmf_battery_pm_notify(struct notifier_block *nb, unsigned long action,
+				 void *data)
+{
+	bool online;
+
+	if (action != PM_SUSPEND_PREPARE || READ_ONCE(sleep_on_charger))
+		return NOTIFY_DONE;
+	mutex_lock(&sample_lock);
+	online = sample_valid && is_online(&sample);
+	mutex_unlock(&sample_lock);
+	if (!online)
+		return NOTIFY_DONE;
+	pr_info("cmf-battery: charger connected, no system sleep\n");
+	return notifier_from_errno(-EBUSY);
+}
+
+static struct notifier_block cmf_battery_pm_nb = {
+	.notifier_call = cmf_battery_pm_notify,
+};
+
 static void poll_battery(struct work_struct *work)
 {
 	struct cmf_sample next;
@@ -483,6 +514,7 @@ static int cmf_battery_try(void)
 	}
 	INIT_DELAYED_WORK(&poll, poll_battery);
 	schedule_delayed_work(&poll, msecs_to_jiffies(5000));
+	register_pm_notifier(&cmf_battery_pm_nb);
 	i2c_put_adapter(adapter);
 	return 0;
 
@@ -534,6 +566,7 @@ static void __exit cmf_battery_exit(void)
 	cancel_delayed_work_sync(&cmf_battery_work);
 	if (!cmf_battery_done)
 		return;
+	unregister_pm_notifier(&cmf_battery_pm_nb);
 	cancel_delayed_work_sync(&poll);
 	power_supply_unregister(usb);
 	power_supply_unregister(battery);
