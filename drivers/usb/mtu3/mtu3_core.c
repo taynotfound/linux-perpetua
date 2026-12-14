@@ -1037,7 +1037,13 @@ int ssusb_gadget_suspend(struct ssusb_mtk *ssusb, pm_message_t msg)
 	if (!mtu->gadget_driver)
 		return 0;
 
-	if (mtu->connected)
+	/*
+	 * A port without VBUS sense sees a pulled cable as a suspended bus,
+	 * never as a disconnect. Sleep with the bus suspended: the host is
+	 * not talking to us, and a charger driver can keep the system awake
+	 * while VBUS is there.
+	 */
+	if (mtu->connected && !mtu->suspended)
 		return -EBUSY;
 
 	mtu3_dev_suspend(mtu);
