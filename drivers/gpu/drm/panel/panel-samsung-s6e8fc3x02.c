@@ -7,9 +7,16 @@
 
 #include <linux/backlight.h>
 #include <linux/delay.h>
+#include <linux/fp_illumination.h>
+#include <linux/fs.h>
 #include <linux/gpio/consumer.h>
+#include <linux/kref.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+#include <linux/workqueue.h>
 #include <drm/display/drm_dsc.h>
 #include <drm/display/drm_dsc_helper.h>
 #include <drm/drm_connector.h>
@@ -30,6 +37,8 @@ struct s6e8fc3x02 {
 	struct mutex lock;
 	bool prepared;
 	bool backlight_unblank;
+	/* Fingerprint HBM is on; the backlight keeps its level for afterwards. */
+	bool hbm;
 };
 
 static const struct drm_dsc_config s6e8fc3x02_dsc = {
@@ -99,6 +108,27 @@ static void s6e8fc3x02_write(struct mipi_dsi_multi_context *ctx,
 	static const u8 data[] = { seq }; \
 	s6e8fc3x02_write(ctx, data, ARRAY_SIZE(data)); \
 } while (0)
+
+/* DBV for the backlight's level, outside the vendor's excluded 417..424. */
+static void s6e8fc3x02_dbv(struct s6e8fc3x02 *ctx, u8 dbv[3])
+{
+	u16 level = backlight_get_brightness(ctx->panel.backlight);
+
+	if (level >= 417 && level <= 424)
+		level = 425;
+	dbv[0] = 0x51;
+	dbv[1] = level >> 8;
+	dbv[2] = level & 0xff;
+}
+
+/* The vendor sends brightness command packs in HS mode; returns the old flags. */
+static unsigned long s6e8fc3x02_hs_begin(struct s6e8fc3x02 *ctx)
+{
+	unsigned long flags = ctx->dsi->mode_flags;
+
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	return flags;
+}
 
 static void s6e8fc3x02_power_off(struct s6e8fc3x02 *ctx)
 {
@@ -212,6 +242,7 @@ static int s6e8fc3x02_unprepare(struct drm_panel *panel)
 		s6e8fc3x02_power_off(ctx);
 		ctx->prepared = false;
 		ctx->backlight_unblank = false;
+		ctx->hbm = false;
 	}
 	mutex_unlock(&ctx->lock);
 
@@ -277,24 +308,20 @@ static int s6e8fc3x02_bl_update_status(struct backlight_device *bl)
 {
 	struct s6e8fc3x02 *ctx = bl_get_data(bl);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
-	u16 level = backlight_get_brightness(bl);
-	u8 brightness[] = { 0x51, 0x00, 0x00 };
+	u8 brightness[3];
 	unsigned long flags;
 	bool unblank = !backlight_is_blank(bl);
-
-	/* Preserve the panel vendor's normal-brightness exclusion range. */
-	if (level >= 417 && level <= 424)
-		level = 425;
-	brightness[1] = level >> 8;
-	brightness[2] = level & 0xff;
 
 	mutex_lock(&ctx->lock);
 	if (!ctx->prepared)
 		goto out;
+	/* Fingerprint HBM restores the new level when it ends; blanking ends it now. */
+	if (ctx->hbm && unblank)
+		goto out;
+	ctx->hbm = false;
 
-	/* The vendor backlight command pack is sent in HS mode. */
-	flags = ctx->dsi->mode_flags;
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	s6e8fc3x02_dbv(ctx, brightness);
+	flags = s6e8fc3x02_hs_begin(ctx);
 	/* The panel bridge also calls this for its backlight power changes. */
 	if (unblank && ctx->backlight_unblank)
 		ctx->dsi->mode_flags |= MIPI_DSI_MODE_VIDEO_CMD;
@@ -307,6 +334,8 @@ out:
 	mutex_unlock(&ctx->lock);
 	return dsi_ctx.accum_err;
 }
+
+#include "panel-samsung-s6e8fc3x02-fp.h"
 
 static const struct backlight_ops s6e8fc3x02_bl_ops = {
 	.options = BL_CORE_SUSPENDRESUME,
@@ -365,6 +394,10 @@ static int s6e8fc3x02_probe(struct mipi_dsi_device *dsi)
 	if (IS_ERR(ctx->panel.backlight))
 		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
 				     "Failed to register backlight\n");
+
+	ret = s6e8fc3x02_fp_init(ctx);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to register fingerprint illumination\n");
 
 	drm_panel_add(&ctx->panel);
 	ret = mipi_dsi_attach(dsi);
