@@ -449,6 +449,11 @@ static int __vhci_create_device(struct vhci_data *data, __u8 opcode)
 	hdev->setup = vhci_setup;
 	hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
 	hci_set_quirk(hdev, HCI_QUIRK_SYNC_FLOWCTL_SUPPORTED);
+	/* Keep links through system sleep: the controller behind it (a phone's
+	 * userspace H4 bridge) stays powered, and a sleep every minute would
+	 * otherwise drop headphones every minute.
+	 */
+	hci_set_quirk(hdev, HCI_QUIRK_NO_SUSPEND_NOTIFIER);
 
 	/* bit 6 is for external configuration */
 	if (opcode & 0x40)
