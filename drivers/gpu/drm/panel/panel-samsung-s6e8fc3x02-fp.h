@@ -65,7 +65,7 @@ static int s6e8fc3x02_fp_on_locked(struct s6e8fc3x02_fp *fp)
 	unsigned long flags;
 
 	mutex_lock(&ctx->lock);
-	if (!ctx->prepared || backlight_is_blank(bl) || !backlight_get_brightness(bl)) {
+	if (!ctx->prepared || ctx->idle || backlight_is_blank(bl) || !backlight_get_brightness(bl)) {
 		mutex_unlock(&ctx->lock);
 		return -EHOSTDOWN;
 	}
