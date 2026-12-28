@@ -593,6 +593,15 @@ static int cmf_battery_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, cmf_battery_put_charger, NULL);
 	if (ret)
 		return ret;
+	/*
+	 * No charge termination (CHG_EOC bit 1), as LK leaves it: with it, on
+	 * a USB host port, the charger cycled through sleep, fault, done and
+	 * fast charge about five times a second (tetris-0072). The charger
+	 * driver sets it in its probe, which ran before its supply existed.
+	 */
+	ret = regmap_update_bits(map, PMU(0x28), BIT(1), 0);
+	if (ret)
+		return ret;
 
 	ret = collect(&sample);
 	if (ret)
