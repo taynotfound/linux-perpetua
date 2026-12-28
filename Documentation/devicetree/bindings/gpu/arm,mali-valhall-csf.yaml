@@ -20,6 +20,7 @@ properties:
           - enum:
               - google,gs201-mali
               - mediatek,mt6897-mali
+              - mediatek,mt6878-mali
               - mediatek,mt8196-mali
               - nxp,imx95-mali            # G310
               - rockchip,rk3588-mali
@@ -149,6 +150,27 @@ allOf:
       required:
         - nvmem-cells
         - nvmem-cell-names
+        - power-domains
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6878-mali
+    then:
+      properties:
+        mali-supply: false
+        sram-supply: false
+        operating-points-v2: false
+        power-domains:
+          maxItems: 1
+        power-domain-names: false
+        clocks:
+          maxItems: 2
+        clock-names:
+          items:
+            - const: core
+            - const: stacks
+      required:
         - power-domains
 
 examples:

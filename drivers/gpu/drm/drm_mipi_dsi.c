@@ -455,6 +455,8 @@ static ssize_t mipi_dsi_device_transfer(struct mipi_dsi_device *dsi,
 
 	if (dsi->mode_flags & MIPI_DSI_MODE_LPM)
 		msg->flags |= MIPI_DSI_MSG_USE_LPM;
+	if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO_CMD)
+		msg->flags |= MIPI_DSI_MSG_VIDEO_CMD;
 
 	return ops->transfer(dsi->host, msg);
 }

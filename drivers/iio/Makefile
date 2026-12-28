@@ -47,3 +47,5 @@ obj-y += resolver/
 obj-y += temperature/
 obj-y += test/
 obj-y += trigger/
+
+obj-$(CONFIG_CMF_SCP_SENSORS) += cmf-scp-sensors.o

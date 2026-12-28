@@ -1,470 +1,704 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * MediaTek MT6877 (MD6297) CCCI kernel RPC responder
+ * MediaTek CCCI: the kernel side of the modem's remote procedure calls.
+ *
+ * Between the runtime data and HS2 the modem asks the AP for board
+ * facts over the RPC channels (queue 1): which pins its SIM and band
+ * detection lines are on, their levels, a board ADC reading, and
+ * attributes LK put into the device tree.
+ * A request is
+ *
+ *	CCCI header, u32 op, u32 count, count x { u32 len, data, pad to 4 }
+ *
+ * and the answer has the same layout with op | 0xffff0000 and the slot
+ * (header reserved word) kept. Handled here, as the stock in-kernel RPC
+ * port does:
+ *
+ *  - 0x4002 GET_GPIO_NUM: modem pin number for a pin name, from the
+ *    board's "mediatek,md-gpio-names"/"mediatek,md-gpios";
+ *  - 0x4005 GET_EINT_ATTR: one attribute of a SIM hot plug interrupt,
+ *    from the board's "mediatek,md-sim-eints";
+ *  - 0x4009 GET_GPIO_ADC: pin numbers and levels for up to 3 (10 in the
+ *    second version) pin names, and the board ADC ("mediatek,md-adc");
+ *  - 0x400E DTSI_QUERY: a u32 property of the "mediatek,md_attr_node"
+ *    node LK creates;
+ *  - 0x400D CCCI_LHIF_MAPPING: once the modem is up, and again when it
+ *    activates a PDN, it tells which DPMAIF UL queue a CCMNI sends on
+ *    (its "logical HIF" queue); the downstream driver records the queue and
+ *    answers 0, and the modem repeats the request until it does;
+ *  - 0x4016 RF_ECID_DATA: the RF chips' ECIDs; the downstream driver only
+ *    acknowledges them.
+ *
+ * The four operations the kernel does not answer itself
+ * (system property, SAR table, DRDI copy, crystal calibration) go to
+ * /dev/ccci_rpc unchanged, the answer comes back the same way. Every
+ * other operation is answered "no such operation", the downstream answer to
+ * an unknown one.
+ *
+ * Copyright (C) 2016 MediaTek Inc.
+ * Copyright (C) 2026 serlk
  */
 
+#include <linux/device.h>
+#include <linux/gpio/consumer.h>
+#include <linux/gpio/driver.h>
 #include <linux/of.h>
-#include <linux/slab.h>
+#include <linux/skbuff.h>
 #include <linux/string.h>
+#include <linux/unaligned.h>
 
 #include "mtk_ccci.h"
 
-#define RPC_API_RESP_ID			0xFFFF0000
-#define RPC_MAX_ARG_NUM			6
-#define RPC_MAX_BUF_SIZE		2048
+#define RPC_GET_GPIO_NUM	0x4002
+#define RPC_GET_EINT_ATTR	0x4005
+#define RPC_GET_GPIO_ADC	0x4009
+#define RPC_LHIF_MAPPING	0x400d
+#define RPC_DTSI_QUERY		0x400e
+#define RPC_RF_ECID_DATA	0x4016
+/* served by userspace */
+#define RPC_QUERY_AP_SYS_PROP	0x400f
+#define RPC_SAR_TABLE_IDX	0x4010
+#define RPC_AMMS_DRDI_CONTROL	0x4014
+#define RPC_SAVE_MD_CAPID	0x4015
+#define RPC_RESP		0xffff0000
 
-#define IPC_RPC_GET_TDD_EINT_NUM_OP	0x4001
-#define IPC_RPC_GET_GPIO_NUM_OP		0x4002
-#define IPC_RPC_GET_ADC_NUM_OP		0x4003
-#define IPC_RPC_GET_EMI_CLK_TYPE_OP	0x4004
-#define IPC_RPC_GET_EINT_ATTR_OP	0x4005
-#define IPC_RPC_GET_GPIO_VAL_OP		0x4006
-#define IPC_RPC_GET_ADC_VAL_OP		0x4007
-#define IPC_RPC_GET_RF_CLK_BUF_OP	0x4008
-#define IPC_RPC_GET_GPIO_ADC_OP		0x4009
-#define IPC_RPC_USIM2NFC_OP		0x400A
-#define IPC_RPC_CCCI_LHIF_MAPPING	0x400D
-#define IPC_RPC_DTSI_QUERY_OP		0x400E
-#define IPC_RPC_QUERY_AP_SYS_PROPERTY	0x400F
-#define IPC_RPC_SAR_TABLE_IDX_QUERY_OP	0x4010
-#define IPC_RPC_QUERY_CARD_TYPE		0x4013
+#define RPC_MAX_ARGS		6
+#define RPC_MAX_BUF		2048	/* request, header included */
+#define RPC_SLOTS		2	/* concurrent requests */
+#define RPC_HDR_LEN		(sizeof(struct mtk_ccci_header) + 8)
 
-#define FS_NO_ERROR			0
-#define FS_NO_OP			(-1)
-#define FS_PARAM_ERROR			(-2)
-#define FS_FUNC_FAIL			(-5)
+/* return codes of the modem's FS/RPC API */
+#define RPC_NO_OP		-1
+#define RPC_PARAM_ERROR		-2
+#define RPC_FUNC_FAIL		-5
 
-enum sim_eint_query_type {
-	SIM_EINT_NUM		= 0,
-	SIM_EINT_DEBOUNCE	= 1,
-	SIM_EINT_POLA		= 2,
-	SIM_EINT_SENS		= 3,
-	SIM_EINT_SOCKE		= 4,
-	SIM_EINT_DEDICATEDEN	= 5,
-	SIM_EINT_SRCPIN		= 6,
-};
+/* GET_EINT_ATTR: attributes per SIM, errors */
+#define RPC_EINT_ATTRS		7	/* eint, debounce, polarity, ... */
+#define RPC_EINT_SIMS		4
+#define RPC_EINT_BAD_TYPE	-12
+#define RPC_EINT_BAD_NAME	-11
 
-struct rpc_buffer {
-	struct ccci_header header;
-	u32 op_id;
-	u32 para_num;
-	u8 buffer[];
+/* DTSI_QUERY */
+#define RPC_REQ_PROP_VALUE	1
+#define RPC_DTSI_NAME_LEN	64
+
+struct mtk_ccci_rpc_dtsi_in {
+	u8 req;
+	u8 index;
+	char name[RPC_DTSI_NAME_LEN];
 } __packed;
 
-struct rpc_pkt {
+struct mtk_ccci_rpc_dtsi_out {
+	__le32 value;
+	char str[RPC_DTSI_NAME_LEN];
+} __packed;
+
+/* GET_GPIO_ADC: what to look up (reqMask) */
+#define RPC_REQ_GPIO_PIN	BIT(0)
+#define RPC_REQ_GPIO_VALUE	BIT(1)
+#define RPC_REQ_ADC_PIN		BIT(4)
+#define RPC_REQ_ADC_VALUE	BIT(5)
+
+#define RPC_GPIO_NAME_LEN	34
+#define RPC_ADC_NAME_LEN	33
+#define RPC_GPIO_ADC_PINS_V1	3
+#define RPC_GPIO_ADC_PINS_V2	10
+
+/*
+ * The two versions differ in the number of pins and the width of the
+ * two masks only; the modem tells them apart by size.
+ */
+#define DEFINE_RPC_GPIO_ADC(_v, _mask_t, _pins)				\
+struct mtk_ccci_rpc_gpio_adc_in_##_v {					\
+	_mask_t req;							\
+	_mask_t valid_pins;						\
+	char pin_name[_pins][RPC_GPIO_NAME_LEN];			\
+	__le32 pin[_pins];						\
+	char adc_name[RPC_ADC_NAME_LEN];				\
+	__le32 adc_ch;							\
+	__le32 adc_count;						\
+} __packed;								\
+struct mtk_ccci_rpc_gpio_adc_out_##_v {					\
+	__le32 pin[_pins];						\
+	__le32 level[_pins];						\
+	__le32 adc_ch;							\
+	__le32 adc_sum;							\
+} __packed
+
+DEFINE_RPC_GPIO_ADC(v1, u8, RPC_GPIO_ADC_PINS_V1);
+DEFINE_RPC_GPIO_ADC(v2, __le16, RPC_GPIO_ADC_PINS_V2);
+static_assert(sizeof(struct mtk_ccci_rpc_gpio_adc_in_v1) == 157);
+static_assert(sizeof(struct mtk_ccci_rpc_gpio_adc_in_v2) == 425);
+static_assert(sizeof(struct mtk_ccci_rpc_gpio_adc_out_v2) == 88);
+
+#define RPC_REPLY_MAX		sizeof(struct mtk_ccci_rpc_gpio_adc_out_v2)
+static_assert(RPC_REPLY_MAX >= sizeof(struct mtk_ccci_rpc_dtsi_out));
+
+struct mtk_ccci_rpc_arg {
 	u32 len;
 	const void *buf;
 };
 
-struct ccci_rpc_clkbuf_input {
-	u16 clkbuf_num;
-	u32 afc_cw_data;
+/* CCCI_LHIF_MAPPING: the modem's logical HIF queues */
+enum {
+	RPC_LHIF_HWQ_SW_DL,
+	RPC_LHIF_HWQ_SW_UL,
+	RPC_LHIF_HWQ_AP_UL_Q0,		/* DPMAIF UL queue 0: data */
+	RPC_LHIF_HWQ_AP_UL_Q1,		/* DPMAIF UL queue 3: IMS */
+	RPC_LHIF_HWQ_DIRECT_DL,
+};
+
+struct mtk_ccci_rpc_lhif_map {
+	__le32 net_if;			/* CCMNI index */
+	__le32 lhif_q;
 } __packed;
 
-struct ccci_rpc_clkbuf_result {
-	u16 clkbuf_count;
-	u8 clkbuf_status[4];
-	u8 clkbuf_swctrl_status[4];
-	u16 clkbuf_driving[4];
-} __packed;
+struct mtk_ccci_rpc_reply {
+	unsigned int num;
+	struct {
+		u32 len;
+		u8 data[RPC_REPLY_MAX];
+	} arg[2];
+};
 
-struct ccci_rpc_md_dtsi_input {
-	u8 req;
-	u8 index;
-	char str_name[64];
-} __packed;
-
-struct ccci_rpc_md_dtsi_output {
-	u32 ret_value;
-	char ret_string[64];
-} __packed;
-
-struct ccci_rpc_usim2nfc {
-	u8 lock_vsim1;
-} __packed;
+static void rpc_reply_u32(struct mtk_ccci_rpc_reply *r, s32 v)
+{
+	r->arg[r->num].len = 4;
+	put_unaligned_le32(v, r->arg[r->num].data);
+	r->num++;
+}
 
 /*
- * Stock MD GPIO mapping from OnePlus Nord CE 2 (ivan) DTB gpio_usage_mapping.
- * Both MD-side names and DTS property names are matched.
+ * The pin behind a modem pin name: "mediatek,md-gpios" holds a specifier
+ * per name in "mediatek,md-gpio-names". The modem numbers the pins as
+ * the GPIO controller does.
  */
-struct md_gpio_map {
-	const char *name;
-	u32 md_gpio;
-};
-
-static const struct md_gpio_map ivan_md_gpios[] = {
-	{ "GPIO_FDD_Band_Support_Detection_1",		71 },
-	{ "GPIO_FDD_BAND_SUPPORT_DETECT_1ST_PIN",	71 },
-	{ "GPIO_FDD_Band_Support_Detection_2",		72 },
-	{ "GPIO_FDD_BAND_SUPPORT_DETECT_2ND_PIN",	72 },
-	{ "GPIO_FDD_Band_Support_Detection_3",		73 },
-	{ "GPIO_FDD_BAND_SUPPORT_DETECT_3RD_PIN",	73 },
-	{ "GPIO_FDD_Band_Support_Detection_4",		74 },
-	{ "GPIO_FDD_BAND_SUPPORT_DETECT_4TH_PIN",	74 },
-	{ "GPIO_RF_PWREN_RST_PIN",			75 },
-	{ "GPIO_SIM2_SIO",				170 },
-	{ "GPIO_SIM2_SCLK",				171 },
-	{ "GPIO_SIM2_SRST",				172 },
-	{ "GPIO_SIM1_SRST",				173 },
-	{ "GPIO_SIM1_SCLK",				174 },
-	{ "GPIO_SIM1_SIO",				175 },
-	{ "GPIO_SIM1_HOT_PLUG",				176 },
-	{ "GPIO_SIM2_HOT_PLUG",				177 },
-};
-
-static int lookup_md_gpio(const char *name)
+static int mtk_ccci_rpc_gpio_spec(struct mtk_ccci *ccci, const char *name,
+				  u32 len, struct of_phandle_args *spec)
 {
-	int i;
+	struct device_node *np = ccci->dev->of_node;
+	const char *dt_name;
+	int i, n;
 
-	for (i = 0; i < ARRAY_SIZE(ivan_md_gpios); i++) {
-		if (!strcmp(name, ivan_md_gpios[i].name))
-			return ivan_md_gpios[i].md_gpio;
+	len = strnlen(name, len);
+	n = of_property_count_strings(np, "mediatek,md-gpio-names");
+	for (i = 0; i < n; i++) {
+		if (of_property_read_string_index(np, "mediatek,md-gpio-names",
+						  i, &dt_name))
+			break;
+		if (strlen(dt_name) != len || memcmp(dt_name, name, len))
+			continue;
+		return of_parse_phandle_with_args(np, "mediatek,md-gpios",
+						  "#gpio-cells", i, spec);
 	}
 	return -ENOENT;
 }
 
-/*
- * Stock SIM hot-plug EINT attributes from OnePlus Nord CE 2 (ivan) DTB:
- *   SIM1: interrupts=<0 8>, debounce=<0 10000>, dedicated=<0 0>, src_pin=<0 1>, sockettype=<0 0>
- *   SIM2: interrupts=<1 8>, debounce=<1 10000>, dedicated=<1 0>, src_pin=<1 2>, sockettype=<1 0>
- * Note: AP debounce is in us (10000), MD expects ms (10000 / 1000 = 10).
- *       IRQ_TYPE_LEVEL_LOW (8) -> pola = (8 & 0x5) ? 1 : 0 = 0, sens = (8 & 0x3) ? 1 : 0 = 0.
- */
-static int get_sim_eint_attr(const char *name, u32 type, u32 *val_out)
+static int mtk_ccci_rpc_gpio_pin(struct mtk_ccci *ccci, const char *name,
+				 u32 len, u32 *pin)
 {
-	int sim_idx = -1;
-
-	if (strstr(name, "SIM1") || strstr(name, "sim1"))
-		sim_idx = 0;
-	else if (strstr(name, "SIM2") || strstr(name, "sim2"))
-		sim_idx = 1;
-	else
-		return -EINVAL;
-
-	switch (type) {
-	case SIM_EINT_NUM:
-		*val_out = sim_idx;
-		return 0;
-	case SIM_EINT_DEBOUNCE:
-		*val_out = 10;
-		return 0;
-	case SIM_EINT_POLA:
-		/* IRQ_TYPE_LEVEL_LOW (8) -> active low polarity (0) */
-		*val_out = 0;
-		return 0;
-	case SIM_EINT_SENS:
-		/* IRQ_TYPE_LEVEL_LOW (8) -> level-sensitive (0) */
-		*val_out = 0;
-		return 0;
-	case SIM_EINT_SOCKE:
-		*val_out = 0;
-		return 0;
-	case SIM_EINT_DEDICATEDEN:
-		*val_out = 0;
-		return 0;
-	case SIM_EINT_SRCPIN:
-		*val_out = sim_idx + 1;
-		return 0;
-	default:
-		return -EINVAL;
-	}
-}
-
-static void rpc_send_reply(struct mtk_ccci *md, const struct rpc_buffer *req,
-			   struct rpc_pkt *out_pkts, u32 out_num)
-{
-	u8 *resp_buf;
-	struct ccci_header hdr;
-	u32 *hdr_op;
-	u8 *ptr;
-	size_t payload_len;
-	u32 i;
+	struct of_phandle_args spec;
 	int ret;
 
-	resp_buf = kzalloc(RPC_MAX_BUF_SIZE, GFP_KERNEL);
-	if (!resp_buf)
-		return;
-
-	hdr_op = (u32 *)resp_buf;
-	hdr_op[0] = req->op_id | RPC_API_RESP_ID;
-	hdr_op[1] = out_num;
-
-	ptr = resp_buf + 8;
-	payload_len = 8;
-
-	for (i = 0; i < out_num; i++) {
-		u32 aligned = ALIGN(out_pkts[i].len, 4);
-
-		if (payload_len + 4 + aligned > RPC_MAX_BUF_SIZE - sizeof(hdr)) {
-			dev_err(md->dev, "RPC reply overflow op=0x%x\n", req->op_id);
-			kfree(resp_buf);
-			return;
-		}
-		*(u32 *)ptr = out_pkts[i].len;
-		ptr += 4;
-		if (out_pkts[i].len)
-			memcpy(ptr, out_pkts[i].buf, out_pkts[i].len);
-		ptr += aligned;
-		payload_len += 4 + aligned;
-	}
-
-	hdr.data[0] = 0;
-	hdr.data[1] = sizeof(hdr) + payload_len;
-	hdr.channel = CCCI_RPC_TX;
-	hdr.seq_num = 0;
-	hdr.assert_bit = 0;
-	hdr.reserved = req->header.reserved;
-
-	ret = mtk_ccci_ccif_send_pkt(md, 1, &hdr, resp_buf, payload_len);
+	ret = mtk_ccci_rpc_gpio_spec(ccci, name, len, &spec);
 	if (ret)
-		dev_err(md->dev, "RPC reply send failed op=0x%x ret=%d\n",
-			req->op_id, ret);
-
-	kfree(resp_buf);
+		return ret;
+	of_node_put(spec.np);
+	if (spec.args_count < 1)
+		return -EINVAL;
+	*pin = spec.args[0];
+	return 0;
 }
 
 /*
- * Returns true if handled in kernel, false if it should be routed to userspace
- * (/dev/ccci_rpc).
+ * The level of a pin. The pin is read, not requested: requesting it
+ * would switch it to its GPIO function, and the SIM lines among these
+ * must stay with the modem. Reading the input level does not touch the
+ * pin setup.
  */
-bool mtk_ccci_rpc_handle(struct mtk_ccci *md, struct sk_buff *skb)
+static int mtk_ccci_rpc_gpio_level(struct mtk_ccci *ccci, u32 pin)
 {
-	const struct rpc_buffer *rpc;
-	struct rpc_pkt in_pkt[RPC_MAX_ARG_NUM];
-	struct rpc_pkt out_pkt[RPC_MAX_ARG_NUM];
-	u32 tmp[64];
-	u32 out_num = 0;
-	const u8 *ptr;
-	size_t off;
-	u32 i;
+	struct device_node *np = ccci->dev->of_node;
+	struct of_phandle_args spec;
+	struct gpio_device *gdev;
+	struct gpio_desc *desc;
+	int ret;
 
-	if (skb->len < sizeof(*rpc))
+	/* all md-gpios are on one controller: take the first one's */
+	ret = of_parse_phandle_with_args(np, "mediatek,md-gpios",
+					 "#gpio-cells", 0, &spec);
+	if (ret)
+		return ret;
+	gdev = gpio_device_find_by_fwnode(of_fwnode_handle(spec.np));
+	of_node_put(spec.np);
+	if (!gdev)
+		return -EPROBE_DEFER;
+	desc = gpio_device_get_desc(gdev, pin);
+	ret = IS_ERR(desc) ? PTR_ERR(desc) :
+			     gpiod_get_raw_value_cansleep(desc);
+	gpio_device_put(gdev);
+	return ret;
+}
+
+static void mtk_ccci_rpc_gpio_num(struct mtk_ccci *ccci,
+				  const struct mtk_ccci_rpc_arg *arg,
+				  unsigned int num,
+				  struct mtk_ccci_rpc_reply *r)
+{
+	s32 val;
+	u32 pin;
+
+	if (num < 2 || !arg[0].len) {
+		val = RPC_PARAM_ERROR;
+	} else if (mtk_ccci_rpc_gpio_pin(ccci, arg[0].buf, arg[0].len, &pin)) {
+		dev_info(ccci->dev, "RPC: no modem pin for %.*s\n",
+			 (int)strnlen(arg[0].buf, arg[0].len), (char *)arg[0].buf);
+		val = RPC_FUNC_FAIL;
+	} else {
+		dev_info(ccci->dev, "RPC: %.*s is modem pin %u\n",
+			 (int)strnlen(arg[0].buf, arg[0].len),
+			 (char *)arg[0].buf, pin);
+		val = pin;
+	}
+	/* the stock answer carries the result twice */
+	rpc_reply_u32(r, val);
+	rpc_reply_u32(r, val);
+}
+
+/*
+ * The SIM a hot plug interrupt name stands for: the modem asks for
+ * "MD1_SIM<n>_HOT_PLUG_EINT" (the factory device tree node is named with
+ * dashes, which the downstream driver accepts too). Returns 0-based, or -1.
+ */
+static int mtk_ccci_rpc_eint_sim(const char *name, u32 len)
+{
+	char want[24];
+	int sim;
+
+	len = strnlen(name, len);
+	for (sim = 0; sim < RPC_EINT_SIMS; sim++) {
+		snprintf(want, sizeof(want), "MD1_SIM%d_HOT_PLUG_EINT", sim + 1);
+		if (len == strlen(want) && !memcmp(name, want, len))
+			return sim;
+		strreplace(want, '_', '-');
+		if (len == strlen(want) && !memcmp(name, want, len))
+			return sim;
+	}
+	return -1;
+}
+
+/*
+ * "mediatek,md-sim-eints" has one row per SIM of RPC_EINT_ATTRS values
+ * in the modem's order and units: interrupt number, debounce (ms),
+ * polarity (1 high), sensitivity (1 edge), socket type, dedicated, source
+ * pin. A negative value means "not set".
+ */
+static void mtk_ccci_rpc_eint_attr(struct mtk_ccci *ccci,
+				   const struct mtk_ccci_rpc_arg *arg,
+				   unsigned int num,
+				   struct mtk_ccci_rpc_reply *r)
+{
+	u32 type, val;
+	s32 ret;
+	int sim;
+
+	if (num < 3 || !arg[0].len || arg[2].len < 4) {
+		rpc_reply_u32(r, RPC_PARAM_ERROR);
+		rpc_reply_u32(r, RPC_PARAM_ERROR);
+		return;
+	}
+	type = get_unaligned_le32(arg[2].buf);
+	sim = mtk_ccci_rpc_eint_sim(arg[0].buf, arg[0].len);
+	if (type >= RPC_EINT_ATTRS)
+		ret = RPC_EINT_BAD_TYPE;
+	else if (sim < 0 ||
+		 of_property_read_u32_index(ccci->dev->of_node,
+					    "mediatek,md-sim-eints",
+					    sim * RPC_EINT_ATTRS + type, &val) ||
+		 (s32)val < 0)
+		ret = RPC_EINT_BAD_NAME;
+	else
+		ret = 0;
+	dev_info(ccci->dev, "RPC: EINT %.*s attribute %u -> %d%s\n",
+		 (int)strnlen(arg[0].buf, arg[0].len), (char *)arg[0].buf,
+		 type, ret ? ret : (s32)val, ret ? " (error)" : "");
+	rpc_reply_u32(r, ret);
+	if (ret)
+		rpc_reply_u32(r, ret);
+	else
+		rpc_reply_u32(r, val);
+}
+
+/* a GET_GPIO_ADC request of either version, and the answer to it */
+struct mtk_ccci_rpc_gpio_adc {
+	unsigned int pins;
+	u16 req;
+	u16 valid;
+	const char (*name)[RPC_GPIO_NAME_LEN];
+	u32 pin_in[RPC_GPIO_ADC_PINS_V2];
+	u32 adc_count;
+	/* answer, 0x0f bytes where nothing was found (as the downstream driver) */
+	u32 pin[RPC_GPIO_ADC_PINS_V2];
+	u32 level[RPC_GPIO_ADC_PINS_V2];
+	u32 adc_ch;
+	u32 adc_sum;
+};
+
+/*
+ * The board ADC: "mediatek,md-adc" = <channel raw>, the channel number
+ * the modem is told and one raw reading, as the downstream driver takes once
+ * at boot and repeats for every sample the modem asks for.
+ */
+static int mtk_ccci_rpc_adc(struct mtk_ccci *ccci, u32 *ch, u32 *raw)
+{
+	struct device_node *np = ccci->dev->of_node;
+	int ret;
+
+	ret = of_property_read_u32_index(np, "mediatek,md-adc", 0, ch);
+	if (!ret)
+		ret = of_property_read_u32_index(np, "mediatek,md-adc", 1, raw);
+	return ret;
+}
+
+static void mtk_ccci_rpc_gpio_adc_do(struct mtk_ccci *ccci,
+				     struct mtk_ccci_rpc_gpio_adc *g)
+{
+	bool want_pin = g->req & RPC_REQ_GPIO_PIN;
+	bool want_level = g->req & RPC_REQ_GPIO_VALUE;
+	unsigned int i;
+	u32 ch, raw, pin;
+	int level;
+
+	memset(g->pin, 0xf, sizeof(g->pin));
+	memset(g->level, 0xf, sizeof(g->level));
+	memset(&g->adc_ch, 0xf, sizeof(g->adc_ch));
+	memset(&g->adc_sum, 0xf, sizeof(g->adc_sum));
+
+	for (i = 0; i < g->pins; i++) {
+		if (!(g->valid & BIT(i)))
+			continue;
+		if (want_pin) {
+			/* by name; with both bits, the level of that pin */
+			if (mtk_ccci_rpc_gpio_pin(ccci, g->name[i],
+						  RPC_GPIO_NAME_LEN, &pin)) {
+				dev_info(ccci->dev, "RPC: no modem pin for %.*s\n",
+					 RPC_GPIO_NAME_LEN, g->name[i]);
+				continue;
+			}
+			g->pin[i] = pin;
+		} else {
+			/* by the number the modem gave */
+			pin = g->pin_in[i];
+		}
+		if (!want_level)
+			continue;
+		level = mtk_ccci_rpc_gpio_level(ccci, pin);
+		if (level < 0) {
+			dev_info(ccci->dev, "RPC: pin %u level: %d\n", pin,
+				 level);
+			continue;
+		}
+		g->level[i] = level;
+	}
+
+	if (!(g->req & (RPC_REQ_ADC_PIN | RPC_REQ_ADC_VALUE)))
+		return;
+	if (mtk_ccci_rpc_adc(ccci, &ch, &raw)) {
+		dev_info(ccci->dev, "RPC: no board ADC described\n");
+		return;
+	}
+	/* the downstream driver has one ADC for the modem and ignores the name */
+	if (g->req & RPC_REQ_ADC_PIN)
+		g->adc_ch = ch;
+	if (g->req & RPC_REQ_ADC_VALUE)
+		g->adc_sum = raw * g->adc_count;
+}
+
+static void mtk_ccci_rpc_gpio_adc(struct mtk_ccci *ccci,
+				  const struct mtk_ccci_rpc_arg *arg,
+				  unsigned int num,
+				  struct mtk_ccci_rpc_reply *r)
+{
+	struct mtk_ccci_rpc_gpio_adc *g;
+	unsigned int i;
+
+	g = kzalloc(sizeof(*g), GFP_KERNEL);
+	if (!g || num != 1)
+		goto err;
+
+	if (arg[0].len == sizeof(struct mtk_ccci_rpc_gpio_adc_in_v1)) {
+		const struct mtk_ccci_rpc_gpio_adc_in_v1 *in = arg[0].buf;
+
+		g->pins = RPC_GPIO_ADC_PINS_V1;
+		g->req = in->req;
+		g->valid = in->valid_pins;
+		g->name = in->pin_name;
+		for (i = 0; i < g->pins; i++)
+			g->pin_in[i] = get_unaligned_le32(&in->pin[i]);
+		g->adc_count = get_unaligned_le32(&in->adc_count);
+	} else if (arg[0].len == sizeof(struct mtk_ccci_rpc_gpio_adc_in_v2)) {
+		const struct mtk_ccci_rpc_gpio_adc_in_v2 *in = arg[0].buf;
+
+		g->pins = RPC_GPIO_ADC_PINS_V2;
+		g->req = get_unaligned_le16(&in->req);
+		g->valid = get_unaligned_le16(&in->valid_pins);
+		g->name = in->pin_name;
+		for (i = 0; i < g->pins; i++)
+			g->pin_in[i] = get_unaligned_le32(&in->pin[i]);
+		g->adc_count = get_unaligned_le32(&in->adc_count);
+	} else {
+		dev_err(ccci->dev, "RPC GPIO/ADC: unknown request size %u\n",
+			arg[0].len);
+		goto err;
+	}
+
+	mtk_ccci_rpc_gpio_adc_do(ccci, g);
+	dev_info(ccci->dev, "RPC GPIO/ADC v%u: request %#x pins %#x -> pins %*ph levels %*ph ADC %#x/%#x\n",
+		 g->pins == RPC_GPIO_ADC_PINS_V1 ? 1 : 2, g->req, g->valid,
+		 (int)(g->pins * 4), g->pin, (int)(g->pins * 4), g->level,
+		 g->adc_ch, g->adc_sum);
+
+	/* a status word, then the answer of the request's version */
+	rpc_reply_u32(r, 0);
+	r->arg[1].len = 2 * 4 * g->pins + 8;
+	for (i = 0; i < g->pins; i++) {
+		put_unaligned_le32(g->pin[i], r->arg[1].data + 4 * i);
+		put_unaligned_le32(g->level[i],
+				   r->arg[1].data + 4 * (g->pins + i));
+	}
+	put_unaligned_le32(g->adc_ch, r->arg[1].data + 8 * g->pins);
+	put_unaligned_le32(g->adc_sum, r->arg[1].data + 8 * g->pins + 4);
+	r->num = 2;
+	kfree(g);
+	return;
+
+err:
+	kfree(g);
+	rpc_reply_u32(r, RPC_PARAM_ERROR);
+	rpc_reply_u32(r, RPC_PARAM_ERROR);
+}
+
+static void mtk_ccci_rpc_dtsi(struct mtk_ccci *ccci,
+			      const struct mtk_ccci_rpc_arg *arg,
+			      unsigned int num, struct mtk_ccci_rpc_reply *r)
+{
+	struct mtk_ccci_rpc_dtsi_out out;
+	struct mtk_ccci_rpc_dtsi_in in;
+	struct device_node *np;
+	char name[RPC_DTSI_NAME_LEN + 1];
+	u32 val;
+
+	if (num != 1 || arg[0].len < sizeof(in)) {
+		rpc_reply_u32(r, RPC_PARAM_ERROR);
+		rpc_reply_u32(r, RPC_PARAM_ERROR);
+		return;
+	}
+	memcpy(&in, arg[0].buf, sizeof(in));
+	memcpy(name, in.name, sizeof(in.name));
+	name[RPC_DTSI_NAME_LEN] = '\0';
+
+	/* "failure" is a buffer of 0x0f bytes, as in the MediaTek downstream driver */
+	memset(&out, 0xf, sizeof(out));
+	np = of_find_compatible_node(NULL, NULL, "mediatek,md_attr_node");
+	if (np && in.req == RPC_REQ_PROP_VALUE &&
+	    !of_property_read_u32(np, name, &val))
+		out.value = cpu_to_le32(val);
+	of_node_put(np);
+	dev_info(ccci->dev, "RPC: %s = %#x%s\n", name, le32_to_cpu(out.value),
+		 np ? "" : " (no md_attr_node)");
+
+	rpc_reply_u32(r, 0);
+	r->arg[1].len = sizeof(out);
+	memcpy(r->arg[1].data, &out, sizeof(out));
+	r->num = 2;
+}
+
+/*
+ * The modem binds a CCMNI to one of the DPMAIF UL queues: the downstream
+ * driver puts normal data on queue 0 and the IMS CCMNI on queue 3. The
+ * answer is 0 whatever the mapping, as in the MediaTek downstream driver,
+ * which only logs a CCMNI or queue it does not know.
+ */
+static void mtk_ccci_rpc_lhif_map(struct mtk_ccci *ccci,
+				  const struct mtk_ccci_rpc_arg *arg,
+				  unsigned int num,
+				  struct mtk_ccci_rpc_reply *r)
+{
+	struct mtk_ccci_rpc_lhif_map map;
+	u32 net_if, lhif_q;
+	int txq = -1;
+
+	if (num != 1 || arg[0].len < sizeof(map)) {
+		rpc_reply_u32(r, RPC_PARAM_ERROR);
+		rpc_reply_u32(r, RPC_PARAM_ERROR);
+		return;
+	}
+	memcpy(&map, arg[0].buf, sizeof(map));
+	net_if = le32_to_cpu(map.net_if);
+	lhif_q = le32_to_cpu(map.lhif_q);
+
+	if (lhif_q == RPC_LHIF_HWQ_AP_UL_Q0)
+		txq = 0;
+	else if (lhif_q == RPC_LHIF_HWQ_AP_UL_Q1)
+		txq = 3;
+
+	if (net_if >= MTK_CCCI_NET_LINKS || txq < 0)
+		dev_warn(ccci->dev, "RPC: LHIF mapping of CCMNI %u to queue %u ignored\n",
+			 net_if, lhif_q);
+	else {
+		WRITE_ONCE(ccci->net_txq[net_if], txq);
+		dev_info(ccci->dev, "RPC: CCMNI %u sends on DPMAIF UL queue %d (LHIF queue %u)\n",
+			 net_if, txq, lhif_q);
+	}
+
+	rpc_reply_u32(r, 0);
+	rpc_reply_u32(r, 0);
+}
+
+static int mtk_ccci_rpc_send(struct mtk_ccci *ccci,
+			     const struct mtk_ccci_header *req_hdr, u32 op,
+			     const struct mtk_ccci_rpc_reply *r)
+{
+	struct mtk_ccci_header *hdr;
+	struct sk_buff *skb;
+	unsigned int i, len = RPC_HDR_LEN;
+	u8 *p;
+	int ret;
+
+	for (i = 0; i < r->num; i++)
+		len += 4 + ALIGN(r->arg[i].len, 4);
+	skb = mtk_ccci_alloc_skb(len, GFP_KERNEL);
+	if (!skb)
+		return -ENOMEM;
+	p = skb_put_zero(skb, len);
+
+	hdr = (void *)p;
+	hdr->data[0] = req_hdr->data[0];
+	hdr->data[1] = cpu_to_le32(len);
+	hdr->status = cpu_to_le32(MTK_CCCI_CH_RPC_TX);
+	hdr->reserved = req_hdr->reserved;
+	put_unaligned_le32(op | RPC_RESP, p + sizeof(*hdr));
+	put_unaligned_le32(r->num, p + sizeof(*hdr) + 4);
+	p += RPC_HDR_LEN;
+	for (i = 0; i < r->num; i++) {
+		put_unaligned_le32(r->arg[i].len, p);
+		memcpy(p + 4, r->arg[i].data, r->arg[i].len);
+		p += 4 + ALIGN(r->arg[i].len, 4);
+	}
+
+	ret = mtk_ccci_send_skb(ccci, MTK_CCCI_Q_RPC, skb);
+	if (ret)
+		kfree_skb(skb);
+	return ret;
+}
+
+static bool mtk_ccci_rpc_for_userspace(u32 op)
+{
+	switch (op) {
+	case RPC_QUERY_AP_SYS_PROP:
+	case RPC_SAR_TABLE_IDX:
+	case RPC_AMMS_DRDI_CONTROL:
+	case RPC_SAVE_MD_CAPID:
 		return true;
-
-	rpc = (const struct rpc_buffer *)skb->data;
-
-	/* Route userspace-owned RPC ops to /dev/ccci_rpc if open, else log */
-	if (rpc->op_id == IPC_RPC_QUERY_AP_SYS_PROPERTY ||
-	    rpc->op_id == IPC_RPC_SAR_TABLE_IDX_QUERY_OP) {
-		dev_info(md->dev, "RPC userspace op=0x%04x para_num=%u resv=%u\n",
-			 rpc->op_id, rpc->para_num, rpc->header.reserved);
+	default:
 		return false;
 	}
+}
 
-	if (rpc->para_num > RPC_MAX_ARG_NUM) {
-		dev_err(md->dev, "RPC invalid para_num=%u op=0x%04x\n",
-			rpc->para_num, rpc->op_id);
-		return true;
+/**
+ * mtk_ccci_rpc_recv() - answer a modem RPC request
+ * @ccci: driver state
+ * @skb: request with its CCCI header; always taken
+ *
+ * Malformed requests are dropped without an answer, as in the MediaTek downstream
+ * driver. Requests for the userspace server wait in /dev/ccci_rpc, also
+ * while nobody has it open: the modem waits for its answer.
+ *
+ * Return: 0, or -EBUSY when /dev/ccci_rpc is full (the request stays in
+ * the ring).
+ */
+int mtk_ccci_rpc_recv(struct mtk_ccci *ccci, struct sk_buff *skb)
+{
+	struct mtk_ccci_rpc_arg arg[RPC_MAX_ARGS];
+	struct mtk_ccci_rpc_reply *r;
+	struct mtk_ccci_header hdr;
+	u32 op, num, off, i;
+	int ret;
+
+	if (skb->len < RPC_HDR_LEN)
+		goto bad;
+	op = get_unaligned_le32(skb->data + sizeof(hdr));
+	if (mtk_ccci_rpc_for_userspace(op)) {
+		dev_info(ccci->dev, "RPC %#x (%u bytes) to /dev/%s\n", op,
+			 skb->len, ccci->cdev_rpc.misc.name);
+		return mtk_ccci_cdev_recv(&ccci->cdev_rpc, skb);
 	}
 
-	ptr = rpc->buffer;
-	off = sizeof(*rpc);
-	for (i = 0; i < rpc->para_num; i++) {
-		u32 len, aligned;
+	if (skb->len > RPC_MAX_BUF)
+		goto bad;
+	memcpy(&hdr, skb->data, sizeof(hdr));
+	num = get_unaligned_le32(skb->data + sizeof(hdr) + 4);
+	if (le32_to_cpu(hdr.reserved) > RPC_SLOTS || num > RPC_MAX_ARGS)
+		goto bad;
 
+	off = RPC_HDR_LEN;
+	for (i = 0; i < num; i++) {
 		if (off + 4 > skb->len)
-			return true;
-		len = *(const u32 *)ptr;
-		aligned = ALIGN(len, 4);
-		if (off + 4 + aligned > skb->len)
-			return true;
-		in_pkt[i].len = len;
-		in_pkt[i].buf = ptr + 4;
-		ptr += 4 + aligned;
-		off += 4 + aligned;
+			goto bad;
+		arg[i].len = get_unaligned_le32(skb->data + off);
+		off += 4;
+		if (arg[i].len > skb->len - off)
+			goto bad;
+		arg[i].buf = skb->data + off;
+		off += ALIGN(arg[i].len, 4);
 	}
 
-	memset(tmp, 0, sizeof(tmp));
-
-	switch (rpc->op_id) {
-	case IPC_RPC_GET_EINT_ATTR_OP: {
-		char name[64];
-		u32 type = 0, val = 0;
-		int ret = FS_PARAM_ERROR;
-
-		if (rpc->para_num >= 3 && in_pkt[0].len > 0 && in_pkt[2].len >= 4) {
-			size_t n = min_t(size_t, in_pkt[0].len, sizeof(name) - 1);
-
-			memcpy(name, in_pkt[0].buf, n);
-			name[n] = '\0';
-			type = *(const u32 *)in_pkt[2].buf;
-			if (!get_sim_eint_attr(name, type, &val))
-				ret = FS_NO_ERROR;
-			else
-				ret = FS_FUNC_FAIL;
-			dev_info(md->dev, "RPC EINT_ATTR name='%s' type=%u -> ret=%d val=%u\n",
-				 name, type, ret, val);
+	r = kzalloc(sizeof(*r), GFP_KERNEL);
+	if (!r)
+		goto out;
+	switch (op) {
+	case RPC_GET_GPIO_NUM:
+		mtk_ccci_rpc_gpio_num(ccci, arg, num, r);
+		break;
+	case RPC_GET_EINT_ATTR:
+		mtk_ccci_rpc_eint_attr(ccci, arg, num, r);
+		break;
+	case RPC_GET_GPIO_ADC:
+		mtk_ccci_rpc_gpio_adc(ccci, arg, num, r);
+		break;
+	case RPC_DTSI_QUERY:
+		mtk_ccci_rpc_dtsi(ccci, arg, num, r);
+		break;
+	case RPC_LHIF_MAPPING:
+		mtk_ccci_rpc_lhif_map(ccci, arg, num, r);
+		break;
+	case RPC_RF_ECID_DATA:
+		/* acknowledged, not kept, as in the MediaTek downstream driver */
+		if (num == 1) {
+			dev_info(ccci->dev, "RPC: RF ECID data, %u bytes\n",
+				 arg[0].len);
+			rpc_reply_u32(r, 0);
+			rpc_reply_u32(r, 0);
+		} else {
+			rpc_reply_u32(r, RPC_PARAM_ERROR);
+			rpc_reply_u32(r, RPC_PARAM_ERROR);
 		}
-		tmp[0] = (u32)ret;
-		tmp[1] = val;
-		out_pkt[0].len = sizeof(u32);
-		out_pkt[0].buf = &tmp[0];
-		out_pkt[1].len = sizeof(u32);
-		out_pkt[1].buf = &tmp[1];
-		out_num = 2;
 		break;
-	}
-
-	case IPC_RPC_GET_RF_CLK_BUF_OP: {
-		struct ccci_rpc_clkbuf_result *res = (struct ccci_rpc_clkbuf_result *)&tmp[1];
-
-		/* MT6877 uses PMIC RF clock buffer (clkbuf_status/swctrl/driving = 0) */
-		tmp[0] = FS_NO_ERROR;
-		res->clkbuf_count = 4;
-		dev_info(md->dev, "RPC RF_CLK_BUF -> PMIC count=4\n");
-		out_pkt[0].len = sizeof(u32);
-		out_pkt[0].buf = &tmp[0];
-		out_pkt[1].len = sizeof(*res);
-		out_pkt[1].buf = res;
-		out_num = 2;
-		break;
-	}
-
-	case IPC_RPC_DTSI_QUERY_OP: {
-		struct ccci_rpc_md_dtsi_output *out = (struct ccci_rpc_md_dtsi_output *)&tmp[1];
-
-		memset(out, 0x0F, sizeof(*out));
-		if (rpc->para_num >= 1 && in_pkt[0].len >= sizeof(struct ccci_rpc_md_dtsi_input)) {
-			const struct ccci_rpc_md_dtsi_input *in = in_pkt[0].buf;
-			char prop[65];
-
-			memcpy(prop, in->str_name, 64);
-			prop[64] = '\0';
-			if (!strcmp(prop, "mediatek,md_drdi_rf_set_idx")) {
-				u32 val = 0xfffffff1;
-
-				of_property_read_u32(md->dev->of_node, prop, &val);
-				out->ret_value = val;
-			}
-			dev_info(md->dev, "RPC DTSI_QUERY req=%u idx=%u prop='%s' -> 0x%x\n",
-				 in->req, in->index, prop, out->ret_value);
-		}
-		tmp[0] = FS_NO_ERROR;
-		out_pkt[0].len = sizeof(u32);
-		out_pkt[0].buf = &tmp[0];
-		out_pkt[1].len = sizeof(*out);
-		out_pkt[1].buf = out;
-		out_num = 2;
-		break;
-	}
-
-	case IPC_RPC_USIM2NFC_OP: {
-		struct ccci_rpc_usim2nfc *out = (struct ccci_rpc_usim2nfc *)&tmp[1];
-
-		if (rpc->para_num >= 1 && in_pkt[0].len >= 1)
-			out->lock_vsim1 = *(const u8 *)in_pkt[0].buf;
-		dev_info(md->dev, "RPC USIM2NFC lock_vsim1=%u\n", out->lock_vsim1);
-		tmp[0] = FS_NO_ERROR;
-		out_pkt[0].len = sizeof(u32);
-		out_pkt[0].buf = &tmp[0];
-		out_pkt[1].len = sizeof(*out);
-		out_pkt[1].buf = out;
-		out_num = 2;
-		break;
-	}
-
-	case IPC_RPC_CCCI_LHIF_MAPPING: {
-		dev_info(md->dev, "RPC LHIF_MAPPING acknowledged\n");
-		tmp[0] = FS_NO_ERROR;
-		out_pkt[0].len = sizeof(u32);
-		out_pkt[0].buf = &tmp[0];
-		out_pkt[1].len = sizeof(u32);
-		out_pkt[1].buf = &tmp[0];
-		out_num = 2;
-		break;
-	}
-
-	case IPC_RPC_GET_EMI_CLK_TYPE_OP: {
-		/* LPDDR4X default type=0, clk=0 */
-		dev_info(md->dev, "RPC EMI_CLK_TYPE -> 0, 0\n");
-		tmp[0] = FS_NO_ERROR;
-		tmp[1] = 0;
-		tmp[2] = 0;
-		out_pkt[0].len = sizeof(u32);
-		out_pkt[0].buf = &tmp[0];
-		out_pkt[1].len = sizeof(u32);
-		out_pkt[1].buf = &tmp[1];
-		out_pkt[2].len = sizeof(u32);
-		out_pkt[2].buf = &tmp[2];
-		out_num = 3;
-		break;
-	}
-
-	case IPC_RPC_GET_GPIO_NUM_OP: {
-		char name[64] = "";
-		int gpio_num = FS_FUNC_FAIL;
-
-		if (rpc->para_num >= 1 && in_pkt[0].len > 0) {
-			size_t n = min_t(size_t, in_pkt[0].len, sizeof(name) - 1);
-
-			memcpy(name, in_pkt[0].buf, n);
-			name[n] = '\0';
-			gpio_num = lookup_md_gpio(name);
-			if (gpio_num < 0)
-				gpio_num = FS_FUNC_FAIL;
-		}
-		dev_info(md->dev, "RPC GET_GPIO_NUM name='%s' -> %d\n",
-			 name, gpio_num);
-		tmp[0] = (u32)gpio_num;
-		out_pkt[0].len = sizeof(u32);
-		out_pkt[0].buf = &tmp[0];
-		out_pkt[1].len = sizeof(u32);
-		out_pkt[1].buf = &tmp[0];
-		out_num = 2;
-		break;
-	}
-
-	case IPC_RPC_GET_TDD_EINT_NUM_OP:
-	case IPC_RPC_GET_ADC_NUM_OP: {
-		char name[64] = "";
-
-		if (rpc->para_num >= 1 && in_pkt[0].len > 0) {
-			size_t n = min_t(size_t, in_pkt[0].len, sizeof(name) - 1);
-
-			memcpy(name, in_pkt[0].buf, n);
-			name[n] = '\0';
-		}
-		dev_info(md->dev, "RPC op=0x%04x name='%s' -> FUNC_FAIL\n",
-			 rpc->op_id, name);
-		tmp[0] = (u32)FS_FUNC_FAIL;
-		out_pkt[0].len = sizeof(u32);
-		out_pkt[0].buf = &tmp[0];
-		out_pkt[1].len = sizeof(u32);
-		out_pkt[1].buf = &tmp[0];
-		out_num = 2;
-		break;
-	}
-
-	case IPC_RPC_GET_GPIO_VAL_OP:
-	case IPC_RPC_GET_ADC_VAL_OP: {
-		u32 num = (rpc->para_num >= 1 && in_pkt[0].len >= 4) ?
-			  *(const u32 *)in_pkt[0].buf : 0;
-
-		dev_info(md->dev, "RPC op=0x%04x num=%u -> 0\n", rpc->op_id, num);
-		tmp[0] = 0;
-		out_pkt[0].len = sizeof(u32);
-		out_pkt[0].buf = &tmp[0];
-		out_pkt[1].len = sizeof(u32);
-		out_pkt[1].buf = &tmp[0];
-		out_num = 2;
-		break;
-	}
-
-	case IPC_RPC_QUERY_CARD_TYPE:
-		dev_info(md->dev, "RPC QUERY_CARD_TYPE\n");
-		out_num = 0;
-		break;
-
 	default:
-		dev_warn(md->dev, "RPC unhandled op=0x%04x para_num=%u len=%u\n",
-			 rpc->op_id, rpc->para_num, skb->len);
-		tmp[0] = (u32)FS_NO_OP;
-		out_pkt[0].len = sizeof(u32);
-		out_pkt[0].buf = &tmp[0];
-		out_num = 1;
+		dev_info(ccci->dev, "RPC %#x (%u args) not handled\n", op, num);
+		rpc_reply_u32(r, RPC_NO_OP);
 		break;
 	}
+	ret = mtk_ccci_rpc_send(ccci, &hdr, op, r);
+	if (ret)
+		dev_err(ccci->dev, "RPC %#x answer: %d\n", op, ret);
+	kfree(r);
+	goto out;
 
-	rpc_send_reply(md, rpc, out_pkt, out_num);
-	return true;
+bad:
+	dev_err_ratelimited(ccci->dev, "malformed RPC request (%u bytes)\n",
+			    skb->len);
+out:
+	consume_skb(skb);
+	return 0;
 }

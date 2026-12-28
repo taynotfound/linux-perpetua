@@ -13,6 +13,7 @@ properties:
   compatible:
     enum:
       - mediatek,mt6897-gpueb-mbox
+      - mediatek,mt6878-gpueb-mbox
       - mediatek,mt8196-gpueb-mbox
 
   reg:
@@ -54,6 +55,14 @@ allOf:
     then:
       required:
         - clocks
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6878-gpueb-mbox
+    then:
+      properties:
+        clocks: false
 
 additionalProperties: false
 

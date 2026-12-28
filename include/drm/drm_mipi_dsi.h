@@ -20,6 +20,8 @@ struct drm_dsc_picture_parameter_set;
 #define MIPI_DSI_MSG_REQ_ACK	BIT(0)
 /* use Low Power Mode to transmit message */
 #define MIPI_DSI_MSG_USE_LPM	BIT(1)
+/* allow a host to send this write while its video stream is running */
+#define MIPI_DSI_MSG_VIDEO_CMD	BIT(2)
 
 /**
  * struct mipi_dsi_msg - read/write DSI buffer
@@ -146,6 +148,8 @@ struct mipi_dsi_host *of_find_mipi_dsi_host_by_node(struct device_node *node);
 #define MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT	BIT(13)
 /* the DSC 1.1 decoder follows VESA Table E-5 (no SCR) for rate control */
 #define MIPI_DSI_MODE_DSC_TABLE_E5	BIT(14)
+/* allow commands to be inserted in the current video stream */
+#define MIPI_DSI_MODE_VIDEO_CMD		BIT(15)
 
 enum mipi_dsi_pixel_format {
 	MIPI_DSI_FMT_RGB888,

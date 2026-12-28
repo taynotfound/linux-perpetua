@@ -44,6 +44,11 @@ properties:
       - const: mediatek,mt8173-mipi-tx
       - const: mediatek,mt8183-mipi-tx
       - const: mediatek,mt8196-mipi-tx
+      - const: mediatek,mt6878-mipi-tx
+
+  mediatek,mmsys:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Powered MMSYS0 supplier for MT6878 DSI0 identity lane selection.
 
   reg:
     maxItems: 1
@@ -101,6 +106,23 @@ allOf:
     then:
       properties:
         mediatek,de-emphasis: false
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6878-mipi-tx
+      required:
+        - compatible
+    then:
+      properties:
+        # MT6878 preserves firmware trim and uses the vendor fixed drive setting.
+        nvmem-cells: false
+        nvmem-cell-names: false
+        drive-strength-microamp: false
+
+    else:
+      properties:
+        mediatek,mmsys: false
 
 additionalProperties: false
 

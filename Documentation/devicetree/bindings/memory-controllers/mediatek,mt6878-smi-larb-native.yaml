@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/memory-controllers/mediatek,mt6878-smi-larb-native.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6878 native display SMI local arbiters
+
+maintainers:
+  - Yong Wu <yong.wu@mediatek.com>
+
+description: |
+  Display larb0 and larb1 occupy 4 KiB at 0x1401e000 and 0x1401f000
+  respectively. Each uses the MMSYS SMI_COMMON gate as its only clock and
+  depends on the native display SMI common at 0x1e801000. The display power
+  and IOMMU providers establish cold ownership before a DMA client can run.
+
+properties:
+  compatible:
+    const: mediatek,mt6878-smi-larb-native
+
+  reg:
+    maxItems: 1
+
+  clocks:
+    maxItems: 1
+    description: MMSYS SMI_COMMON gate for register access.
+
+  clock-names:
+    const: apb
+
+  power-domains:
+    maxItems: 1
+    description: DISP (8) from the native MT6878 display power controller.
+
+  mediatek,smi:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Phandle to the MT6878 native display SMI common.
+
+  mediatek,larb-id:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1]
+    description: Hardware local arbiter ID corresponding to the register bank.
+
+required:
+  - compatible
+  - reg
+  - clocks
+  - clock-names
+  - power-domains
+  - mediatek,smi
+  - mediatek,larb-id
+
+additionalProperties: false
