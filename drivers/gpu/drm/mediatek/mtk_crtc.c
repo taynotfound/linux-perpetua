@@ -145,12 +145,6 @@ bool mtk_crtc_dsc_path_ready(struct drm_crtc *crtc)
 		(!mtk_crtc->fixed_dsc_path || mtk_crtc->dsc_path_held);
 }
 
-static int mtk_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
-{
-	struct drm_crtc_state *state = drm_atomic_get_new_crtc_state(commit, crtc);
-
-	return mtk_crtc_dsc_path_check(to_mtk_crtc(crtc), to_mtk_crtc_state(state));
-}
 
 /* Called from bridge atomic_check; never program hardware in this path. */
 int mtk_crtc_set_dsc_config(struct drm_crtc_state *state,
@@ -1033,7 +1027,7 @@ static int mtk_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit
 	if (gamma_lut && drm_color_lut_size(gamma_lut) != crtc->gamma_size)
 		return -EINVAL;
 
-	return 0;
+	return mtk_crtc_dsc_path_check(to_mtk_crtc(crtc), to_mtk_crtc_state(crtc_state));
 }
 
 static void mtk_crtc_atomic_begin(struct drm_crtc *crtc,
