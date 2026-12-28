@@ -7,7 +7,6 @@
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
-#include <linux/regulator/driver.h>
 
 #include "cmf-md-sequence.h"
 
@@ -82,43 +81,17 @@ int cmf_md_runtime_switch(struct device *dev, bool on)
 }
 EXPORT_SYMBOL_GPL(cmf_md_runtime_switch);
 
-/* Only the CMF start selectors are valid writes in this trial. */
-static const unsigned int start_sel[] = { 0x70, 0x80, 0x40 };
-
-static int cmf_md_set_voltage_sel(struct regulator_dev *rdev, unsigned int sel)
-{
-	if (sel != start_sel[rdev_get_id(rdev)])
-		return -EINVAL;
-	return regulator_set_voltage_sel_regmap(rdev, sel);
-}
-
-static const struct regulator_ops cmf_md_switchable_rail_ops = {
-	.is_enabled = regulator_is_enabled_regmap,
-	.get_voltage_sel = regulator_get_voltage_sel_regmap,
-	.list_voltage = regulator_list_voltage_linear,
-	.map_voltage = regulator_map_voltage_linear,
-	.set_voltage_sel = cmf_md_set_voltage_sel,
-};
-
-static const struct regulator_ops cmf_md_rail_ops = {
-	.is_enabled = regulator_is_enabled_regmap,
-	.get_voltage_sel = regulator_get_voltage_sel_regmap,
-	.list_voltage = regulator_list_voltage_linear,
-};
-
-/* Addresses and linear ranges from CMF's Android MT6363 regulator driver. */
-#define CMF_MD_RAIL(_id, _name, _enreg, _bit, _vsel, _mask, _min, _count) { \
-	.id = _id, .name = _name, .of_match = _name, .owner = THIS_MODULE, \
-	.ops = &cmf_md_rail_ops, .type = REGULATOR_VOLTAGE, \
-	.enable_reg = _enreg, .enable_mask = BIT(_bit), \
-	.vsel_reg = _vsel, .vsel_mask = _mask, \
-	.min_uV = _min, .uV_step = 6250, .n_voltages = _count, \
-}
-
-static const struct regulator_desc rails[] = {
-	CMF_MD_RAIL(0, "vbuck1", 0x240, 1, 0x24d, 0xff, 0, 192),
-	CMF_MD_RAIL(1, "vbuck2", 0x240, 2, 0x24e, 0xff, 0, 192),
-	CMF_MD_RAIL(2, "vsram-modem", 0x243, 6, 0x25a, 0x7f, 400000, 128),
+/*
+ * The modem rails as LK starts them. The MT6363 regulator driver owns them;
+ * this only checks that LK handed them over on and at these selectors.
+ */
+static const struct cmf_md_rail {
+	const char *name;
+	unsigned int enable_reg, enable_mask, vsel_reg, vsel_mask, start_sel;
+} rails[] = {
+	{ "vbuck1", 0x240, BIT(1), 0x24d, 0xff, 0x70 },
+	{ "vbuck2", 0x240, BIT(2), 0x24e, 0xff, 0x80 },
+	{ "vsram-modem", 0x243, BIT(6), 0x25a, 0x7f, 0x40 },
 };
 
 static void cmf_md_remove_domain(void *domain)
@@ -134,7 +107,7 @@ static void cmf_md_remove_provider(void *node)
 static int cmf_md_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct regulator_config config = { .dev = dev };
+	struct regmap *pmic;
 	struct cmf_md_domain *md;
 	struct generic_pm_domain *domain;
 	bool switchable = of_device_is_compatible(dev->of_node,
@@ -143,11 +116,11 @@ static int cmf_md_probe(struct platform_device *pdev)
 	unsigned int value;
 	int i, ret;
 
-	config.regmap = dev_get_regmap(dev->parent, NULL);
-	if (!config.regmap)
+	pmic = dev_get_regmap(dev->parent, NULL);
+	if (!pmic)
 		return -EPROBE_DEFER;
 
-	ret = regmap_read(config.regmap, 0x000b, &value);
+	ret = regmap_read(pmic, 0x000b, &value);
 	if (ret || value != 0x63)
 		return dev_err_probe(dev, ret ?: -ENODEV, "MT6363 chip ID\n");
 
@@ -158,34 +131,16 @@ static int cmf_md_probe(struct platform_device *pdev)
 	if (ret || !(value & BIT(30)))
 		return dev_err_probe(dev, ret ?: -ENODEV, "missing inherited MD power ACK\n");
 
-	/* Check all inherited selectors before regulator core applies constraints. */
+	/* Check all inherited selectors before the regulator driver applies constraints. */
 	if (switchable) {
 		for (i = 0; i < ARRAY_SIZE(rails); i++) {
-			ret = regmap_read(config.regmap, rails[i].enable_reg, &value);
+			ret = regmap_read(pmic, rails[i].enable_reg, &value);
 			if (ret || !(value & rails[i].enable_mask))
 				return dev_err_probe(dev, ret ?: -ENODEV, "%s disabled\n", rails[i].name);
-			ret = regmap_read(config.regmap, rails[i].vsel_reg, &value);
-			if (ret || (value & rails[i].vsel_mask) != start_sel[i])
+			ret = regmap_read(pmic, rails[i].vsel_reg, &value);
+			if (ret || (value & rails[i].vsel_mask) != rails[i].start_sel)
 				return dev_err_probe(dev, ret ?: -ERANGE, "%s selector\n", rails[i].name);
 		}
-	}
-
-	for (i = 0; i < ARRAY_SIZE(rails); i++) {
-		struct device_node *node __free(device_node) =
-			of_get_child_by_name(dev->of_node, rails[i].name);
-		struct regulator_desc *desc;
-		struct regulator_dev *rdev;
-
-		if (!of_device_is_available(node))
-			return -EINVAL;
-		desc = devm_kmemdup(dev, &rails[i], sizeof(*desc), GFP_KERNEL);
-		if (!desc)
-			return -ENOMEM;
-		if (switchable)
-			desc->ops = &cmf_md_switchable_rail_ops;
-		rdev = devm_regulator_register(dev, desc, &config);
-		if (IS_ERR(rdev))
-			return dev_err_probe(dev, PTR_ERR(rdev), "%s\n", rails[i].name);
 	}
 
 	md = devm_kzalloc(dev, sizeof(*md), GFP_KERNEL);
