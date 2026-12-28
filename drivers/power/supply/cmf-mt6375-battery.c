@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/delay.h>
-#include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
+#include <linux/regmap.h>
 #include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
@@ -21,13 +22,24 @@
 #define FG_LATCH_CLEAR BIT(3)
 #define FG_LATCH_ACTIVE BIT(7)
 
-static struct i2c_client *pmu, *gauge, *hk2;
-static struct power_supply *battery, *usb;
+/*
+ * A child of upstream's MT6375 MFD, whose regmap's high byte selects the
+ * I2C address: 0x1xx the PMU (charger, its ADC), 0x2xx the fuel gauge,
+ * 0x4xx the AUXADC. Upstream's mt6375-charger drives the charger; this
+ * sets its limits through its power supply.
+ */
+#define PMU(reg) (0x100 | (reg))
+#define BM(reg) (0x200 | (reg))
+#define HK2(reg) (0x400 | (reg))
+
+static struct regmap *map;
+static struct power_supply *battery, *charger;
 static struct delayed_work poll;
 static DEFINE_MUTEX(sample_lock);
 
 struct cmf_sample {
-	int voltage_uv, current_ua, vbus_uv, capacity, charge_uah, temp;
+	int voltage_uv, current_ua, capacity, charge_uah, temp;
+	bool online;
 	s32 counter;
 };
 
@@ -36,31 +48,30 @@ static s32 initial_counter;
 static int initial_charge_uah;
 static bool sample_valid, seeded;
 
-static int read_reg(struct i2c_client *client, u8 reg, void *buf, u16 len)
+static int read_reg(unsigned int reg, void *buf, size_t len)
 {
-	struct i2c_msg msg[] = {
-		{ .addr = client->addr, .len = 1, .buf = &reg },
-		{ .addr = client->addr, .flags = I2C_M_RD, .len = len, .buf = buf },
-	};
-	int ret = i2c_transfer(client->adapter, msg, ARRAY_SIZE(msg));
-
-	return ret == ARRAY_SIZE(msg) ? 0 : ret < 0 ? ret : -EIO;
+	return regmap_bulk_read(map, reg, buf, len);
 }
 
-static int read_byte(struct i2c_client *client, u8 reg)
+static int read_byte(unsigned int reg)
 {
-	u8 value;
-	int ret = read_reg(client, reg, &value, 1);
+	unsigned int value;
+	int ret = regmap_read(map, reg, &value);
 
 	return ret < 0 ? ret : value;
 }
 
-static int wait_mask(struct i2c_client *client, u8 reg, u8 mask, bool set)
+static int write_byte(unsigned int reg, u8 value)
+{
+	return regmap_write(map, reg, value);
+}
+
+static int wait_mask(unsigned int reg, u8 mask, bool set)
 {
 	int i, ret;
 
 	for (i = 0; i < 25; i++) {
-		ret = read_byte(client, reg);
+		ret = read_byte(reg);
 		if (ret < 0)
 			return ret;
 		if (!!(ret & mask) == set)
@@ -70,22 +81,28 @@ static int wait_mask(struct i2c_client *client, u8 reg, u8 mask, bool set)
 	return -ETIMEDOUT;
 }
 
+/*
+ * shortcut: the charger driver starts its own one-shot conversions (VBUS,
+ * IBUS) under a lock of its own; one landing between our request and our
+ * read leaves this channel's previous result, at most one poll old. Share
+ * the ADC (an IIO driver for it) if that shows.
+ */
 static int read_adc(unsigned int channel, unsigned int scale, int *value)
 {
 	u8 data[2];
 	int ret;
 
-	ret = wait_mask(pmu, 0xa6, GENMASK(7, 4), false);
+	ret = wait_mask(PMU(0xa6), GENMASK(7, 4), false);
 	if (ret)
 		return ret;
-	ret = i2c_smbus_write_byte_data(pmu, 0xa6, channel << 4);
+	ret = write_byte(PMU(0xa6), channel << 4);
 	if (ret)
 		return ret;
 	usleep_range(4400, 6600);
-	ret = wait_mask(pmu, 0xa6, GENMASK(7, 4), false);
+	ret = wait_mask(PMU(0xa6), GENMASK(7, 4), false);
 	if (ret)
 		return ret;
-	ret = read_reg(pmu, 0xaa + (channel - 1) * 2, data, sizeof(data));
+	ret = read_reg(PMU(0xaa + (channel - 1) * 2), data, sizeof(data));
 	if (!ret)
 		*value = get_unaligned_be16(data) * scale;
 	return ret;
@@ -95,14 +112,14 @@ static int read_adc(unsigned int channel, unsigned int scale, int *value)
 static int read_auxadc(u8 request, u8 out, int *raw)
 {
 	u8 data[2];
-	int ret = i2c_smbus_write_byte_data(hk2, 0x38, request);
+	int ret = write_byte(HK2(0x38), request);
 
 	if (ret)
 		return ret;
 	usleep_range(1000, 1200);
-	ret = wait_mask(hk2, out + 1, BIT(7), true);
+	ret = wait_mask(HK2(out + 1), BIT(7), true);
 	if (!ret)
-		ret = read_reg(hk2, out, data, sizeof(data));
+		ret = read_reg(HK2(out), data, sizeof(data));
 	if (!ret)
 		*raw = get_unaligned_le16(data) & GENMASK(11, 0);
 	return ret;
@@ -159,23 +176,23 @@ static int read_gauge(struct cmf_sample *next)
 	s32 current_counts;
 	u32 raw;
 
-	ctrl = read_byte(gauge, FG_LATCH);
+	ctrl = read_byte(BM(FG_LATCH));
 	if (ctrl < 0)
 		return ctrl;
 	if (ctrl & (FG_LATCH_READ | FG_LATCH_CLEAR))
 		return -EBUSY;
 
-	ret = i2c_smbus_write_byte_data(gauge, FG_LATCH, ctrl | FG_LATCH_READ);
+	ret = write_byte(BM(FG_LATCH), ctrl | FG_LATCH_READ);
 	if (!ret)
-		ret = wait_mask(gauge, FG_LATCH_STATUS, FG_LATCH_ACTIVE, true);
+		ret = wait_mask(BM(FG_LATCH_STATUS), FG_LATCH_ACTIVE, true);
 	if (!ret)
-		ret = read_reg(gauge, 0xe7, current_raw, sizeof(current_raw));
+		ret = read_reg(BM(0xe7), current_raw, sizeof(current_raw));
 	if (!ret)
-		ret = read_reg(gauge, 0x78, counter, sizeof(counter));
-	release = i2c_smbus_write_byte_data(gauge, FG_LATCH, ctrl | FG_LATCH_CLEAR);
+		ret = read_reg(BM(0x78), counter, sizeof(counter));
+	release = write_byte(BM(FG_LATCH), ctrl | FG_LATCH_CLEAR);
 	if (!release)
-		release = wait_mask(gauge, FG_LATCH_STATUS, FG_LATCH_ACTIVE, false);
-	restore = i2c_smbus_write_byte_data(gauge, FG_LATCH, ctrl);
+		release = wait_mask(BM(FG_LATCH_STATUS), FG_LATCH_ACTIVE, false);
+	restore = write_byte(BM(FG_LATCH), ctrl);
 	if (restore || release || ret)
 		return restore ?: release ?: ret;
 
@@ -217,8 +234,12 @@ static int collect(struct cmf_sample *next)
 	int ret;
 
 	ret = read_adc(4, 1250, &next->voltage_uv);
-	if (!ret)
-		ret = read_adc(11, 25000, &next->vbus_uv);
+	if (!ret) {
+		/* CHG_STAT0 bit 0: power ready, a charger is connected */
+		ret = read_byte(PMU(0xe0));
+		next->online = ret >= 0 && (ret & BIT(0));
+		ret = min(ret, 0);
+	}
 	if (!ret)
 		ret = read_gauge(next);
 	if (!ret)
@@ -241,11 +262,11 @@ static int collect(struct cmf_sample *next)
 
 static bool is_online(const struct cmf_sample *reading)
 {
-	return reading->vbus_uv >= 4000000;
+	return reading->online;
 }
 
 /*
- * Charger limits (MT6375 PMU at 0x34, registers 0x1xx in mt6375-charger.c).
+ * Charger limits, set through upstream's mt6375-charger.
  * LK leaves 4.35 V (88 % of this battery) and 500 mA. Stock's device tree:
  * 4.49 V, 2.05 A charge, 1.5 A input; here 4.48 V, 1.5 A and 1.5 A.
  * Stock's software JEITA: no charging below 0 C (until 6 C) or from 60 C
@@ -270,15 +291,11 @@ static int jeita(int temp)
 	return temp_state;
 }
 
-static int set_bits(u8 reg, u8 mask, u8 value)
+static int set_charger(enum power_supply_property prop, int value)
 {
-	int ret = read_byte(pmu, reg);
+	union power_supply_propval val = { .intval = value };
 
-	if (ret < 0)
-		return ret;
-	if ((ret & mask) == value)
-		return 0;
-	return i2c_smbus_write_byte_data(pmu, reg, (ret & ~mask) | value);
+	return power_supply_set_property(charger, prop, &val);
 }
 
 /*
@@ -308,7 +325,7 @@ static void apply_limits(const struct cmf_sample *reading)
 {
 	bool was_held = limit_held, held = hold_at_limit(reading->capacity);
 	int before = temp_state, state = jeita(reading->temp);
-	int cv = state == TEMP_WARM ? 4100 : 4480;
+	int cv = state == TEMP_WARM ? 4100000 : 4480000;
 	bool enable = state != TEMP_STOP && !held &&
 		      READ_ONCE(behaviour) == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
 	int ret;
@@ -321,14 +338,15 @@ static void apply_limits(const struct cmf_sample *reading)
 	if (held != was_held)
 		pr_info("cmf-battery: %d %%: %s\n", reading->capacity,
 			held ? "charge limit reached, not charging" : "below the charge limit, charging");
-	/* AICR (mA - 100) / 25 + 2, CV (mV - 3900) / 10, ICHG (mA - 300) / 50 + 6 */
-	ret = set_bits(0x22, 0x7f, (1500 - 100) / 25 + 2);
+	ret = set_charger(POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, 1500000);
 	if (!ret)
-		ret = set_bits(0x25, 0x7f, (cv - 3900) / 10);
+		ret = set_charger(POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE, cv);
 	if (!ret)
-		ret = set_bits(0x26, 0x3f, (1500 - 300) / 50 + 6);
+		ret = set_charger(POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, 1500000);
 	if (!ret)
-		ret = set_bits(0x20, BIT(0), enable ? BIT(0) : 0);
+		ret = set_charger(POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, enable ?
+				  POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO :
+				  POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
 	if (ret)
 		pr_warn_ratelimited("cmf-battery: charger limits not set: %d\n", ret);
 }
@@ -449,23 +467,15 @@ static int battery_writeable(struct power_supply *psy, enum power_supply_propert
 	       prop == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
 }
 
-static enum power_supply_property usb_props[] = { POWER_SUPPLY_PROP_ONLINE };
-
-static int usb_property(struct power_supply *psy, enum power_supply_property prop,
-			union power_supply_propval *val)
+/* The charger driver resets its limits when it syncs: apply ours again. */
+static int charger_changed(struct notifier_block *nb, unsigned long event, void *data)
 {
-	int ret = 0;
-
-	if (prop != POWER_SUPPLY_PROP_ONLINE)
-		return -EINVAL;
-	mutex_lock(&sample_lock);
-	if (sample_valid)
-		val->intval = is_online(&sample);
-	else
-		ret = -ENODATA;
-	mutex_unlock(&sample_lock);
-	return ret;
+	if (event == PSY_EVENT_PROP_CHANGED && data == charger)
+		mod_delayed_work(system_wq, &poll, 0);
+	return NOTIFY_OK;
 }
+
+static struct notifier_block charger_nb = { .notifier_call = charger_changed };
 
 static const struct power_supply_desc battery_desc = {
 	.name = "cmf-battery",
@@ -477,14 +487,6 @@ static const struct power_supply_desc battery_desc = {
 	.property_is_writeable = battery_writeable,
 	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
 			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
-};
-
-static const struct power_supply_desc usb_desc = {
-	.name = "cmf-usb-input",
-	.type = POWER_SUPPLY_TYPE_USB,
-	.properties = usb_props,
-	.num_properties = ARRAY_SIZE(usb_props),
-	.get_property = usb_property,
 };
 
 static bool sleep_on_charger;
@@ -521,86 +523,77 @@ static void poll_battery(struct work_struct *work)
 {
 	struct cmf_sample next;
 	int ret = collect(&next);
+	bool plugged;
 
 	if (!ret)
 		apply_limits(&next);
 	mutex_lock(&sample_lock);
+	plugged = !ret && sample_valid && next.online != sample.online;
 	sample_valid = !ret;
 	if (!ret)
 		sample = next;
 	mutex_unlock(&sample_lock);
 	power_supply_changed(battery);
-	power_supply_changed(usb);
+	if (plugged)
+		power_supply_changed(charger);
 	schedule_delayed_work(&poll, msecs_to_jiffies(5000));
 }
 
 /*
- * Charger events (MediaTek's mt6375.c): status at PMU 0x1d0-0x1df, write 1 to
- * clear; masks at 0x1f0-0x1ff. Only bit 0 (power ready, a charger plugged in)
- * and bit 1 (detach) are unmasked. Either one polls at once, and wakes the
+ * Charger events, from the MFD's interrupt controller: power ready (a
+ * charger plugged in) and detach. Either one polls at once, and wakes the
  * system: plugged in asleep, it would charge without the limits above.
  */
-#define CHG_IRQ0 0xd0
-#define CHG_MSK0 0xf0
-#define CHG_IRQ_REGS 16
-#define CHG_PWR_RDY BIT(0)
-#define CHG_DETACH BIT(1)
-
 static irqreturn_t cmf_battery_irq(int irq, void *data)
 {
 	struct device *dev = data;
-	int evt = read_byte(pmu, CHG_IRQ0);
 
-	if (evt < 0 || !(evt & (CHG_PWR_RDY | CHG_DETACH)))
-		return IRQ_NONE;
-	i2c_smbus_write_byte_data(pmu, CHG_IRQ0, evt & (CHG_PWR_RDY | CHG_DETACH));
 	/* awake until the poll has told user space */
 	pm_wakeup_dev_event(dev, 1000, true);
 	mod_delayed_work(system_wq, &poll, 0);
 	return IRQ_HANDLED;
 }
 
-static int cmf_battery_irq_setup(struct i2c_client *client)
+static int cmf_battery_irq_setup(struct platform_device *pdev)
 {
-	int i, ret;
+	struct device *dev = &pdev->dev;
+	int i, irq, ret;
 
-	for (i = 0; i < CHG_IRQ_REGS; i++) {
-		ret = i2c_smbus_write_byte_data(client, CHG_MSK0 + i, 0xff);
-		if (!ret)
-			ret = i2c_smbus_write_byte_data(client, CHG_IRQ0 + i, 0xff);
+	device_init_wakeup(dev, true);
+	for (i = 0; i < 2; i++) {
+		irq = platform_get_irq(pdev, i);
+		if (irq < 0)
+			return irq;
+		ret = devm_request_threaded_irq(dev, irq, NULL, cmf_battery_irq,
+						IRQF_ONESHOT, "cmf-charger", dev);
 		if (ret)
 			return ret;
+		enable_irq_wake(irq);
 	}
-	ret = i2c_smbus_write_byte_data(client, CHG_MSK0,
-					(u8)~(CHG_PWR_RDY | CHG_DETACH));
-	if (ret)
-		return ret;
-	/* The node's wakeup-source has the I2C core make this the wake IRQ. */
-	return devm_request_threaded_irq(&client->dev, client->irq, NULL,
-					 cmf_battery_irq, IRQF_ONESHOT,
-					 "cmf-charger", &client->dev);
+	return 0;
 }
 
-static int cmf_battery_probe(struct i2c_client *client)
+static void cmf_battery_put_charger(void *data)
 {
-	struct device *dev = &client->dev;
+	power_supply_put(charger);
+}
+
+static int cmf_battery_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
 	struct power_supply_config config = {};
 	int ret;
 
-	pmu = client;
-	gauge = devm_i2c_new_dummy_device(dev, client->adapter, 0x1a);
-	if (IS_ERR(gauge))
-		return PTR_ERR(gauge);
-	hk2 = devm_i2c_new_dummy_device(dev, client->adapter, 0x64);
-	if (IS_ERR(hk2))
-		return PTR_ERR(hk2);
+	map = dev_get_regmap(dev->parent, NULL);
+	if (!map)
+		return -ENODEV;
+	charger = power_supply_get_by_name("mt6375-charger");
+	if (!charger)
+		return dev_err_probe(dev, -EPROBE_DEFER, "no mt6375-charger yet\n");
+	ret = devm_add_action_or_reset(dev, cmf_battery_put_charger, NULL);
+	if (ret)
+		return ret;
 
-	ret = read_byte(pmu, 0x00);
-	if (ret < 0 || (ret & 0xf0) != 0x70)
-		return ret < 0 ? ret : -ENODEV;
-	ret = read_byte(pmu, 0xa4);
-	if (ret < 0 || !(ret & BIT(7)))
-		return ret < 0 ? ret : -ENODATA;
 	ret = collect(&sample);
 	if (ret)
 		return ret;
@@ -612,39 +605,36 @@ static int cmf_battery_probe(struct i2c_client *client)
 	battery = devm_power_supply_register(dev, &battery_desc, &config);
 	if (IS_ERR(battery))
 		return PTR_ERR(battery);
-	usb = devm_power_supply_register(dev, &usb_desc, &config);
-	if (IS_ERR(usb))
-		return PTR_ERR(usb);
-	if (client->irq > 0) {
-		ret = cmf_battery_irq_setup(client);
-		if (ret) {
-			/* the interrupt may have queued a poll already */
-			cancel_delayed_work_sync(&poll);
-			return dev_err_probe(dev, ret, "charger interrupt\n");
-		}
-	} else {
-		dev_warn(dev, "no charger interrupt: plugging in does not wake the system\n");
+	ret = cmf_battery_irq_setup(pdev);
+	if (ret) {
+		/* the interrupt may have queued a poll already */
+		cancel_delayed_work_sync(&poll);
+		return dev_err_probe(dev, ret, "charger interrupt\n");
+	}
+	ret = power_supply_reg_notifier(&charger_nb);
+	if (ret) {
+		cancel_delayed_work_sync(&poll);
+		return ret;
 	}
 	schedule_delayed_work(&poll, msecs_to_jiffies(5000));
 	register_pm_notifier(&cmf_battery_pm_nb);
 	return 0;
 }
 
-static void cmf_battery_remove(struct i2c_client *client)
+static void cmf_battery_remove(struct platform_device *pdev)
 {
 	unregister_pm_notifier(&cmf_battery_pm_nb);
-	if (client->irq > 0)
-		disable_irq(client->irq);
+	power_supply_unreg_notifier(&charger_nb);
 	cancel_delayed_work_sync(&poll);
 }
 
 static const struct of_device_id cmf_battery_of_match[] = {
-	{ .compatible = "mediatek,mt6375" },
+	{ .compatible = "mediatek,mt6375-gauge" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, cmf_battery_of_match);
 
-static struct i2c_driver cmf_battery_driver = {
+static struct platform_driver cmf_battery_driver = {
 	.driver = {
 		.name = "cmf-mt6375-battery",
 		.of_match_table = cmf_battery_of_match,
@@ -652,6 +642,6 @@ static struct i2c_driver cmf_battery_driver = {
 	.probe = cmf_battery_probe,
 	.remove = cmf_battery_remove,
 };
-module_i2c_driver(cmf_battery_driver);
+module_platform_driver(cmf_battery_driver);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("CMF Phone 1 MT6375 battery telemetry, estimated capacity and charger limits");

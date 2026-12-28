@@ -586,6 +586,10 @@ static int mt6375_set_property(struct power_supply *psy,
 		return mt6375_set_ichg(chg, clamp_t(int, val->intval,
 						    MT6375_CC_MIN_UA,
 						    chg->ichg_max_ua));
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+		return mt6375_set_cv(chg, clamp_t(int, val->intval,
+						  MT6375_CV_MIN_UV,
+						  chg->cv_max_uv));
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		switch (val->intval) {
 		case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
@@ -616,6 +620,7 @@ static int mt6375_property_is_writeable(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		return 1;
 	default:

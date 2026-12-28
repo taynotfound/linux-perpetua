@@ -1378,11 +1378,12 @@ config MACSMC_POWER
 
 config BATTERY_CMF_MT6375
 	tristate "CMF Phone 1 MT6375 battery telemetry"
-	depends on I2C
+	depends on CHARGER_MT6375
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 	help
-	  Battery and USB input telemetry for the CMF Phone 1 from the
-	  MT6375 PMU and fuel gauge on I2C bus 5, with estimated capacity.
+	  Battery telemetry for the CMF Phone 1 from the MT6375 fuel gauge
+	  and ADCs, with estimated capacity, and its charging policy (battery
+	  temperature, charge limit, bypass) applied to the MT6375 charger.
 
 endif # POWER_SUPPLY
 

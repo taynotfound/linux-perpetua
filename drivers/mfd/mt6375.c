@@ -16,12 +16,14 @@
 
 #define MT6375_SLAVEID_TCPC	0x4E
 #define MT6375_SLAVEID_PMU	0x34
+#define MT6375_SLAVEID_BM	0x1A
+#define MT6375_SLAVEID_HK2	0x64
 
 #define MT6375_REG_DEV_INFO	0x100
 #define MT6375_REG_CHG_IRQ0	0x1D0
 #define MT6375_REG_PD_EVT	0x1DF
 #define MT6375_REG_CHG_MSK0	0x1F0
-#define MT6375_REG_MAXADDR	0x1FF
+#define MT6375_REG_MAXADDR	0x4FF
 
 #define MT6375_NUM_IRQREGS	(MT6375_REG_PD_EVT - MT6375_REG_CHG_IRQ0 + 1)
 
@@ -43,6 +45,9 @@
 enum {
 	MT6375_BANK_TCPC = 0,
 	MT6375_BANK_PMU = 1,
+	MT6375_BANK_BM = 2,	/* fuel gauge */
+	MT6375_BANK_HK1 = 3,	/* not used */
+	MT6375_BANK_HK2 = 4,	/* AUXADC */
 	MT6375_BANK_MAX,
 };
 
@@ -86,7 +91,7 @@ static int mt6375_regmap_read(void *context, const void *reg_buf,
 	u8 bank_addr = u8_buf[1];
 	int ret;
 
-	if (bank_idx >= MT6375_BANK_MAX)
+	if (bank_idx >= MT6375_BANK_MAX || !info->i2c[bank_idx])
 		return -EINVAL;
 
 	ret = i2c_smbus_read_i2c_block_data(info->i2c[bank_idx], bank_addr,
@@ -106,7 +111,7 @@ static int mt6375_regmap_write(void *context, const void *data, size_t count)
 	u8 bank_idx = u8_buf[0];
 	u8 bank_addr = u8_buf[1];
 
-	if (bank_idx >= MT6375_BANK_MAX || count < 2)
+	if (bank_idx >= MT6375_BANK_MAX || !info->i2c[bank_idx] || count < 2)
 		return -EINVAL;
 
 	return i2c_smbus_write_i2c_block_data(info->i2c[bank_idx], bank_addr,
@@ -144,6 +149,18 @@ static int mt6375_probe(struct i2c_client *i2c)
 	if (IS_ERR(info->i2c[MT6375_BANK_TCPC]))
 		return dev_err_probe(dev, PTR_ERR(info->i2c[MT6375_BANK_TCPC]),
 				     "failed to register TCPC I2C client\n");
+
+	info->i2c[MT6375_BANK_BM] = devm_i2c_new_dummy_device(dev, i2c->adapter,
+							      MT6375_SLAVEID_BM);
+	if (IS_ERR(info->i2c[MT6375_BANK_BM]))
+		return dev_err_probe(dev, PTR_ERR(info->i2c[MT6375_BANK_BM]),
+				     "failed to register fuel gauge I2C client\n");
+
+	info->i2c[MT6375_BANK_HK2] = devm_i2c_new_dummy_device(dev, i2c->adapter,
+							       MT6375_SLAVEID_HK2);
+	if (IS_ERR(info->i2c[MT6375_BANK_HK2]))
+		return dev_err_probe(dev, PTR_ERR(info->i2c[MT6375_BANK_HK2]),
+				     "failed to register AUXADC I2C client\n");
 
 	info->regmap = devm_regmap_init(dev, &mt6375_regmap_bus, info,
 					&mt6375_regmap_config);
