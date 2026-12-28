@@ -1015,11 +1015,11 @@ config REGULATOR_MT6368
 	  MediaTek MT6368 SPMI PMIC, which feeds the connectivity, audio
 	  and card rails of MT6897 boards.
 config REGULATOR_MT636X_RF
-	tristate "MediaTek MT6363 and MT6369 RF regulators"
+	tristate "MediaTek MT6369 RF regulators"
 	depends on SPMI && OF
 	select REGMAP_SPMI
 	help
-	  Enable the RF LDO regulators on the MT6363 and MT6369 SPMI PMICs.
+	  Enable the RF LDO regulators on the MT6369 SPMI PMIC.
 
 config REGULATOR_MT6370
 	tristate "MT6370 SubPMIC Regulator"

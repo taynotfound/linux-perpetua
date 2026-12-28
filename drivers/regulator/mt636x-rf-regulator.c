@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* RF LDO register and voltage data from the MediaTek MT6363/MT6369 vendor drivers. */
+/* RF LDO register and voltage data from the MediaTek MT6369 vendor driver. */
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
@@ -22,10 +22,6 @@
 struct mt636x_rf_chip {
 	const struct regulator_desc *rails;
 	unsigned int count;
-};
-
-static const unsigned int mt6363_vcn13_uv[] = {
-	900000, 1000000, 1100000, 1200000, 1300000, 1700000, 1800000, 1810000,
 };
 
 static const unsigned int mt636x_rfio_uv[] = {
@@ -103,11 +99,6 @@ static const struct regulator_ops mt636x_rf_ops = {
 	.of_map_mode = mt636x_rf_map_mode, \
 }
 
-static const struct regulator_desc mt6363_rf_rails[] = {
-	MT636X_RF_LDO(0, "vcn13", 0x1d07, 0x1b3f, mt6363_vcn13_uv),
-	MT636X_RF_LDO(1, "vrfio18", 0x1bcd, 0x1f2c, mt636x_rfio_uv),
-};
-
 /* Card power follows the stock MT6369 VMCH_EINT_LOW sequence. */
 static int mt6369_vmch_eint_low_enable(struct regulator_dev *rdev)
 {
@@ -162,10 +153,6 @@ static const struct regulator_desc mt6369_rf_rails[] = {
 	},
 };
 
-static const struct mt636x_rf_chip mt6363_rf = {
-	.rails = mt6363_rf_rails, .count = ARRAY_SIZE(mt6363_rf_rails),
-};
-
 static const struct mt636x_rf_chip mt6369_rf = {
 	.rails = mt6369_rf_rails, .count = ARRAY_SIZE(mt6369_rf_rails),
 };
@@ -176,203 +163,6 @@ static const struct regmap_config mt636x_regmap_config = {
 	.max_register = 0xffff,
 	.fast_io = true,
 };
-
-#define MT6363_IRQ_SUMMARY	0x04e
-#define MT6363_IRQ_SUMMARY_PSC	BIT(2)
-#define MT6363_RCS_INT_DONE	0x41b
-#define MT6363_PSC_IRQ_ENABLE	0x90f
-#define MT6363_PSC_IRQ_STATUS	0x91b
-#define MT6363_PSC_CHRDET_ENABLE	0x912
-#define MT6363_PSC_CHRDET_STATUS	0x91c
-#define MT6363_PSC_CHRDET_BITS	GENMASK(1, 0)
-#define MT6363_PSC_IRQ_BASE	48
-#define MT6363_PSC_IRQ_COUNT	8
-#define MT6363_PSC_KEY_BITS	(BIT(0) | BIT(1) | BIT(3) | BIT(4))
-
-struct mt6363_psc_irq {
-	struct device *dev;
-	struct regmap *regmap;
-	struct irq_domain *domain;
-	struct mutex lock;
-	unsigned int enabled;
-	bool armed;
-	int parent_irq;
-};
-
-static void mt6363_psc_bus_lock(struct irq_data *data)
-{
-	struct mt6363_psc_irq *psc = irq_data_get_irq_chip_data(data);
-
-	mutex_lock(&psc->lock);
-}
-
-static void mt6363_psc_bus_sync_unlock(struct irq_data *data)
-{
-	struct mt6363_psc_irq *psc = irq_data_get_irq_chip_data(data);
-	int ret;
-
-	ret = regmap_update_bits(psc->regmap, MT6363_PSC_IRQ_ENABLE,
-				 MT6363_PSC_KEY_BITS, psc->enabled);
-	/* Complete the boot-time RCS transaction after an IRQ is enabled. */
-	if (!ret && psc->enabled && !psc->armed)
-		ret = regmap_write(psc->regmap, MT6363_RCS_INT_DONE, 1);
-	if (!ret)
-		psc->armed = psc->enabled != 0;
-	if (ret)
-		dev_err_ratelimited(psc->dev, "Cannot sync PSC IRQ enables: %d\n", ret);
-	mutex_unlock(&psc->lock);
-}
-
-static void mt6363_psc_irq_mask(struct irq_data *data)
-{
-	struct mt6363_psc_irq *psc = irq_data_get_irq_chip_data(data);
-
-	psc->enabled &= ~BIT(data->hwirq - MT6363_PSC_IRQ_BASE);
-}
-
-static void mt6363_psc_irq_unmask(struct irq_data *data)
-{
-	struct mt6363_psc_irq *psc = irq_data_get_irq_chip_data(data);
-
-	psc->enabled |= BIT(data->hwirq - MT6363_PSC_IRQ_BASE);
-}
-
-static int mt6363_psc_irq_set_wake(struct irq_data *data, unsigned int on)
-{
-	struct mt6363_psc_irq *psc = irq_data_get_irq_chip_data(data);
-
-	return irq_set_irq_wake(psc->parent_irq, on);
-}
-
-static const struct irq_chip mt6363_psc_irq_chip = {
-	.name = "mt6363-psc",
-	.irq_mask = mt6363_psc_irq_mask,
-	.irq_unmask = mt6363_psc_irq_unmask,
-	.irq_bus_lock = mt6363_psc_bus_lock,
-	.irq_bus_sync_unlock = mt6363_psc_bus_sync_unlock,
-	.irq_set_wake = mt6363_psc_irq_set_wake,
-};
-
-static int mt6363_psc_irq_map(struct irq_domain *domain, unsigned int virq,
-			     irq_hw_number_t hwirq)
-{
-	if (hwirq < MT6363_PSC_IRQ_BASE ||
-	    hwirq >= MT6363_PSC_IRQ_BASE + MT6363_PSC_IRQ_COUNT ||
-	    !(MT6363_PSC_KEY_BITS & BIT(hwirq - MT6363_PSC_IRQ_BASE)))
-		return -EINVAL;
-
-	irq_set_chip_data(virq, domain->host_data);
-	irq_set_chip_and_handler(virq, &mt6363_psc_irq_chip, handle_simple_irq);
-	irq_set_nested_thread(virq, true);
-	irq_set_noprobe(virq);
-	return 0;
-}
-
-static const struct irq_domain_ops mt6363_psc_irq_ops = {
-	.map = mt6363_psc_irq_map,
-	.xlate = irq_domain_xlate_onecell,
-};
-
-static irqreturn_t mt6363_psc_irq_thread(int irq, void *data)
-{
-	struct mt6363_psc_irq *psc = data;
-	unsigned int summary, status, virq, bit;
-	unsigned long pending;
-	int ret;
-
-	ret = regmap_read(psc->regmap, MT6363_IRQ_SUMMARY, &summary);
-	if (ret)
-		goto err;
-	if (!(summary & MT6363_IRQ_SUMMARY_PSC))
-		goto complete;
-
-	ret = regmap_read(psc->regmap, MT6363_PSC_IRQ_STATUS, &status);
-	if (ret)
-		goto err;
-	pending = status & MT6363_PSC_KEY_BITS;
-	if (!pending)
-		goto complete;
-
-	for_each_set_bit(bit, &pending, MT6363_PSC_IRQ_COUNT) {
-		virq = irq_find_mapping(psc->domain, MT6363_PSC_IRQ_BASE + bit);
-		if (virq)
-			handle_nested_irq(virq);
-	}
-
-	ret = regmap_write(psc->regmap, MT6363_PSC_IRQ_STATUS, pending);
-	if (ret)
-		goto err;
-complete:
-	ret = regmap_write(psc->regmap, MT6363_RCS_INT_DONE, 1);
-	if (ret)
-		goto err;
-	return IRQ_HANDLED;
-
-err:
-	dev_err_ratelimited(psc->dev, "PSC IRQ register access failed: %d\n", ret);
-	return IRQ_NONE;
-}
-
-static void mt6363_psc_irq_remove(void *data)
-{
-	struct irq_domain *domain = data;
-	unsigned int hwirq, virq;
-
-	for (hwirq = MT6363_PSC_IRQ_BASE;
-	     hwirq < MT6363_PSC_IRQ_BASE + MT6363_PSC_IRQ_COUNT; hwirq++) {
-		virq = irq_find_mapping(domain, hwirq);
-		if (virq)
-			irq_dispose_mapping(virq);
-	}
-	irq_domain_remove(domain);
-}
-
-static int mt6363_psc_irq_init(struct device *dev, struct regmap *regmap)
-{
-	struct mt6363_psc_irq *psc;
-	int ret;
-
-	psc = devm_kzalloc(dev, sizeof(*psc), GFP_KERNEL);
-	if (!psc)
-		return -ENOMEM;
-
-	psc->dev = dev;
-	psc->regmap = regmap;
-	mutex_init(&psc->lock);
-	psc->parent_irq = of_irq_get(dev->of_node, 0);
-	if (psc->parent_irq <= 0)
-		return psc->parent_irq ?: -EINVAL;
-
-	/* Firmware leaves both unhandled MT6363 charger IRQs enabled. */
-	ret = regmap_clear_bits(regmap, MT6363_PSC_CHRDET_ENABLE, MT6363_PSC_CHRDET_BITS);
-	if (ret)
-		return ret;
-	ret = regmap_write(regmap, MT6363_PSC_CHRDET_STATUS, MT6363_PSC_CHRDET_BITS);
-	if (ret)
-		return ret;
-	ret = regmap_clear_bits(regmap, MT6363_PSC_IRQ_ENABLE, MT6363_PSC_KEY_BITS);
-	if (ret)
-		return ret;
-	ret = regmap_write(regmap, MT6363_PSC_IRQ_STATUS, MT6363_PSC_KEY_BITS);
-	if (ret)
-		return ret;
-	ret = regmap_write(regmap, MT6363_RCS_INT_DONE, 1);
-	if (ret)
-		return ret;
-
-	psc->domain = irq_domain_create_linear(dev_fwnode(dev),
-					       MT6363_PSC_IRQ_BASE + MT6363_PSC_IRQ_COUNT,
-					       &mt6363_psc_irq_ops, psc);
-	if (!psc->domain)
-		return -ENOMEM;
-	ret = devm_add_action_or_reset(dev, mt6363_psc_irq_remove, psc->domain);
-	if (ret)
-		return ret;
-
-	return devm_request_threaded_irq(dev, psc->parent_irq, NULL,
-					 mt6363_psc_irq_thread, IRQF_ONESHOT,
-					 "mt6363-psc", psc);
-}
 
 static int mt636x_rf_probe(struct spmi_device *sdev)
 {
@@ -412,18 +202,11 @@ static int mt636x_rf_probe(struct spmi_device *sdev)
 			return dev_err_probe(dev, PTR_ERR(rdev), "Cannot register %s\n", rail->name);
 	}
 
-	if (chip == &mt6363_rf && of_property_present(dev->of_node, "interrupts-extended")) {
-		ret = mt6363_psc_irq_init(dev, config.regmap);
-		if (ret)
-			return dev_err_probe(dev, ret, "Cannot initialize PSC IRQs\n");
-	}
-
 	/* Connectivity children use this parent's byte-addressed PMIC regmap. */
 	return devm_of_platform_populate(dev);
 }
 
 static const struct of_device_id mt636x_rf_of_match[] = {
-	{ .compatible = "mediatek,mt6363-rf-regulators", .data = &mt6363_rf },
 	{ .compatible = "mediatek,mt6369-rf-regulators", .data = &mt6369_rf },
 	{ }
 };
@@ -438,5 +221,5 @@ static struct spmi_driver mt636x_rf_driver = {
 };
 module_spmi_driver(mt636x_rf_driver);
 
-MODULE_DESCRIPTION("MediaTek MT6363 and MT6369 RF regulator driver");
+MODULE_DESCRIPTION("MediaTek MT6369 RF regulator driver");
 MODULE_LICENSE("GPL");
